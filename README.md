@@ -45,6 +45,22 @@ A live **30 fps 720p HD** V4L2 camera widget powered by `ffmpeg` + `numpy` + `Pi
 
 ---
 
+### `bam-tui` — Terminal IGV-Lite (BAM / DNA Alignment Viewer)
+
+A fast, zero-`pysam` TrueColor terminal alignment viewer powered by `samtools`.
+
+- **IGV-Style Coverage Track:** Multi-row depth histogram that automatically splits into color-coded allele fractions (`A` green, `C` blue, `G` gold, `T` red) wherever a SNP/variant ≥ 15% appears.
+- **Reference / Auto-Consensus + Amino Acid Track (`[A]`):** Shows FASTA reference (via `-r ref.fa`) or live inferred consensus, plus optional codon translation.
+- **Packed Read Pileup:** CIGAR-accurate mismatches, deletions (`-`), purple insertions (`I`), splice junctions (`─`), and 3 color modes (`[M]` Strand +/-, Base Quality, MAPQ).
+- **Interactive Navigation:** Pan (`←/→`), scroll reads (`↑/↓`), zoom (`+/-` from `1 bp/col` up to `250 bp/col`), move cursor (`[`/`]`), jump between SNPs (`N`/`P`), jump to `contig:pos` (`G`), or pick any contig (`C`).
+
+```bash
+bam-tui --demo                         # Built-in realistic demo (SNPs, indels, splice)
+bam-tui sample.bam -r reference.fa     # Open your own BAM (+ optional FASTA)
+```
+
+---
+
 ## Requirements (Ubuntu / PipeWire)
 
 - Linux with **PipeWire** (`pw-cat`, `pw-play`, `wpctl`) and **ffmpeg** (for `cam-tui`)

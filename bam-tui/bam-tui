@@ -1,0 +1,1242 @@
+#!/usr/bin/python3
+"""
+bam-tui — Fast, Modern TrueColor Terminal BAM / DNA Alignment Viewer (IGV-Lite)
+Powered by `samtools` (zero pysam dependency) + TrueColor Unicode UI.
+
+Usage:
+  bam-tui sample.bam [-r ref.fa] [-g contig:start-end]
+  bam-tui --demo           # Launch with a realistic synthetic BAM (SNPs, indels, splice)
+"""
+
+import argparse
+import collections
+import math
+import os
+import random
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import termios
+import tty
+
+RST = "\x1b[0m"
+BOLD = "\x1b[1m"
+DIM = "\x1b[2m"
+SYNC_START = "\x1b[?2026h"
+SYNC_END = "\x1b[?2026l"
+
+
+def fg(r, g, b):
+    return f"\x1b[38;2;{int(r)};{int(g)};{int(b)}m"
+
+
+def bg(r, g, b):
+    return f"\x1b[48;2;{int(r)};{int(g)};{int(b)}m"
+
+
+# IGV-inspired Dark Studio Palette
+C_BORDER = fg(64, 76, 96)
+C_TITLE = fg(235, 242, 250) + BOLD
+C_SUB = fg(138, 152, 174)
+C_MUTED = fg(92, 106, 126)
+C_TEXT = fg(224, 232, 242)
+C_WHITE = fg(252, 253, 255)
+C_CYAN = fg(78, 198, 255)
+C_GREEN = fg(82, 214, 115)
+C_YELLOW = fg(247, 204, 72)
+C_ORANGE = fg(250, 148, 52)
+C_RED = fg(255, 86, 92)
+C_PURPLE = fg(194, 118, 255)
+
+# Canonical IGV DNA Base Colors
+BASE_FG = {
+    "A": fg(82, 218, 112),    # Green
+    "C": fg(76, 162, 255),    # Blue
+    "G": fg(246, 172, 52),    # Gold/Orange
+    "T": fg(255, 88, 94),     # Red
+    "N": fg(130, 140, 155),
+}
+BASE_BG = {
+    "A": bg(34, 118, 56),
+    "C": bg(32, 82, 152),
+    "G": bg(146, 92, 22),
+    "T": bg(156, 38, 44),
+    "N": bg(60, 66, 78),
+}
+
+# Read body shading (Forward = cool slate blue, Reverse = warm slate rose)
+BG_FWD = bg(44, 58, 78)
+BG_REV = bg(72, 48, 64)
+FG_FWD = fg(128, 154, 188)
+FG_REV = fg(188, 134, 166)
+BG_LOW_MAPQ = bg(64, 58, 38)
+FG_LOW_MAPQ = fg(195, 176, 108)
+
+BLOCKS = " ▁▂▃▄▅▆▇█"
+CIGAR_RE = re.compile(r"(\d+)([MIDNSHP=X])")
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+CODON_TABLE = {
+    "TTT": "F", "TTC": "F", "TTA": "L", "TTG": "L", "CTT": "L", "CTC": "L", "CTA": "L", "CTG": "L",
+    "ATT": "I", "ATC": "I", "ATA": "I", "ATG": "M", "GTT": "V", "GTC": "V", "GTA": "V", "GTG": "V",
+    "TCT": "S", "TCC": "S", "TCA": "S", "TCG": "S", "CCT": "P", "CCC": "P", "CCA": "P", "CCG": "P",
+    "ACT": "T", "ACC": "T", "ACA": "T", "ACG": "T", "GCT": "A", "GCC": "A", "GCA": "A", "GCG": "A",
+    "TAT": "Y", "TAC": "Y", "TAA": "*", "TAG": "*", "CAT": "H", "CAC": "H", "CAA": "Q", "CAG": "Q",
+    "AAT": "N", "AAC": "N", "AAA": "K", "AAG": "K", "GAT": "D", "GAC": "D", "GAA": "E", "GAG": "E",
+    "TGT": "C", "TGC": "C", "TGA": "*", "TGG": "W", "CGT": "R", "CGC": "R", "CGA": "R", "CGG": "R",
+    "AGT": "S", "AGC": "S", "AGA": "R", "AGG": "R", "GGT": "G", "GGC": "G", "GGA": "G", "GGG": "G",
+}
+
+
+def vis_len(s):
+    return len(ANSI_RE.sub("", s))
+
+
+def pad_vis(s, width, align="left"):
+    vl = vis_len(s)
+    if vl >= width:
+        out = []
+        count = 0
+        i = 0
+        while i < len(s) and count < width:
+            if s[i] == "\x1b":
+                m = ANSI_RE.match(s, i)
+                if m:
+                    out.append(m.group(0))
+                    i = m.end()
+                    continue
+            out.append(s[i])
+            count += 1
+            i += 1
+        out.append(RST)
+        return "".join(out)
+    diff = width - vl
+    if align == "right":
+        return (" " * diff) + s
+    if align == "center":
+        l = diff // 2
+        return (" " * l) + s + (" " * (diff - l))
+    return s + (" " * diff)
+
+
+def make_box(title, right_title, content_lines, width, border_color=C_BORDER):
+    inner_w = max(2, width - 2)
+    t_vis = vis_len(title)
+    r_vis = vis_len(right_title)
+    if right_title:
+        dash_count = max(1, inner_w - t_vis - r_vis - 6)
+        top = (
+            f"{border_color}╭─{RST} {title} "
+            f"{border_color}{'─' * dash_count}{RST} {right_title} {border_color}─╮{RST}"
+        )
+        if vis_len(top) != width:
+            hdr = pad_vis(f"{title}  {right_title}", inner_w - 2)
+            top = f"{border_color}╭─{RST}{hdr}{border_color}─╮{RST}"
+    else:
+        dash_count = max(1, inner_w - t_vis - 3)
+        top = f"{border_color}╭─{RST} {title} {border_color}{'─' * dash_count}╮{RST}"
+        if vis_len(top) != width:
+            hdr = pad_vis(title, inner_w - 2)
+            top = f"{border_color}╭─{RST}{hdr}{border_color}─╮{RST}"
+
+    rows = [top]
+    for line in content_lines:
+        rows.append(f"{border_color}│{RST}{pad_vis(line, inner_w)}{border_color}│{RST}")
+    rows.append(f"{border_color}╰{'─' * inner_w}╯{RST}")
+    return rows
+
+
+# --- BAM / SAM / FASTA Data Layer (via samtools) ---
+
+class AlignedRead:
+    __slots__ = ("qname", "flag", "start", "end", "mapq", "cigar", "isize", "is_rev", "ops", "seq", "qual")
+
+    def __init__(self, qname, flag, start, mapq, cigar, isize, seq, qual):
+        self.qname = qname
+        self.flag = flag
+        self.start = start  # 1-based genomic start
+        self.mapq = mapq
+        self.cigar = cigar
+        self.isize = isize
+        self.is_rev = bool(flag & 16)
+        self.seq = seq.upper()
+        self.qual = qual
+        self.ops = [(int(n), op) for n, op in CIGAR_RE.findall(cigar)]
+        ref_len = sum(n for n, op in self.ops if op in ("M", "D", "N", "=", "X"))
+        self.end = start + max(1, ref_len) - 1
+
+
+def parse_read_alignment(read, win_start, win_end):
+    """Map read bases/deletions/insertions/skips onto genomic positions in [win_start, win_end]."""
+    aligned = {}    # pos -> (base_char, phred_q)   ('D' = deletion, 'N' = intron skip)
+    insertions = {} # pos -> inserted_str (anchored at ref pos immediately before insertion)
+
+    rpos = read.start
+    qpos = 0
+    seq = read.seq
+    qual = read.qual
+    has_qual = len(qual) == len(seq) and qual != "*"
+
+    for n, op in read.ops:
+        if op in ("M", "=", "X"):
+            # Fast overlap check
+            seg_end = rpos + n - 1
+            if seg_end >= win_start and rpos <= win_end:
+                i0 = max(0, win_start - rpos)
+                i1 = min(n, win_end - rpos + 1)
+                for i in range(i0, i1):
+                    qi = qpos + i
+                    base = seq[qi] if qi < len(seq) else "N"
+                    q = (ord(qual[qi]) - 33) if (has_qual and qi < len(qual)) else 35
+                    aligned[rpos + i] = (base, q)
+            rpos += n
+            qpos += n
+        elif op == "I":
+            anchor = rpos - 1
+            if win_start <= anchor <= win_end:
+                ins_seq = seq[qpos : qpos + n]
+                insertions[anchor] = insertions.get(anchor, "") + ins_seq
+            qpos += n
+        elif op == "D":
+            seg_end = rpos + n - 1
+            if seg_end >= win_start and rpos <= win_end:
+                for p in range(max(rpos, win_start), min(seg_end, win_end) + 1):
+                    aligned[p] = ("-", 40)
+            rpos += n
+        elif op == "N":
+            seg_end = rpos + n - 1
+            if seg_end >= win_start and rpos <= win_end:
+                for p in range(max(rpos, win_start), min(seg_end, win_end) + 1):
+                    aligned[p] = ("~", 40)
+            rpos += n
+        elif op == "S":
+            qpos += n
+        # H, P consume neither ref nor seq
+
+    return aligned, insertions
+
+
+class BamSource:
+    def __init__(self, bam_path, ref_path=None):
+        self.bam_path = bam_path
+        self.ref_path = ref_path
+        self.samtools = shutil.which("samtools")
+        if not self.samtools:
+            raise RuntimeError("samtools not found in PATH")
+        self.contigs = []      # list of (name, length, mapped_reads)
+        self.indexed = False
+        self.has_ref = False
+        self._init_metadata()
+
+    def _init_metadata(self):
+        # Check for BAM/CRAM index
+        for ext in (".bai", ".csi", ".crai"):
+            if os.path.exists(self.bam_path + ext) or os.path.exists(re.sub(r"\.(bam|cram)$", ext, self.bam_path)):
+                self.indexed = True
+                break
+
+        if not self.indexed and self.bam_path.endswith(".bam"):
+            # Try indexing silently if writable
+            try:
+                subprocess.run([self.samtools, "index", self.bam_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=15)
+                self.indexed = True
+            except Exception:
+                pass
+
+        # Read contig lengths & mapped counts
+        if self.indexed:
+            try:
+                out = subprocess.check_output([self.samtools, "idxstats", self.bam_path], text=True, stderr=subprocess.DEVNULL)
+                for line in out.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) >= 3 and parts[0] != "*":
+                        self.contigs.append((parts[0], int(parts[1]), int(parts[2])))
+            except Exception:
+                pass
+
+        if not self.contigs:
+            out = subprocess.check_output([self.samtools, "view", "-H", self.bam_path], text=True, stderr=subprocess.DEVNULL)
+            for line in out.splitlines():
+                if line.startswith("@SQ"):
+                    sn, ln = None, 10000
+                    for tok in line.split("\t")[1:]:
+                        if tok.startswith("SN:"):
+                            sn = tok[3:]
+                        elif tok.startswith("LN:"):
+                            ln = int(tok[3:])
+                    if sn:
+                        self.contigs.append((sn, ln, 0))
+
+        if not self.contigs:
+            raise RuntimeError("No contigs (@SQ) found in BAM/SAM header")
+
+        if self.ref_path and os.path.exists(self.ref_path):
+            self.has_ref = True
+            if not os.path.exists(self.ref_path + ".fai"):
+                try:
+                    subprocess.run([self.samtools, "faidx", self.ref_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=10)
+                except Exception:
+                    pass
+
+    def default_region(self):
+        """Pick the first contig with mapped reads and jump to where reads actually start."""
+        best_contig, best_len = self.contigs[0][0], self.contigs[0][1]
+        for name, length, mapped in self.contigs:
+            if mapped > 0:
+                best_contig, best_len = name, length
+                break
+        # Peek first read on that contig so we don't open on empty desert!
+        start = 1
+        try:
+            cmd = [self.samtools, "view", "-F", "4", self.bam_path]
+            if self.indexed:
+                cmd.append(best_contig)
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            first_line = p.stdout.readline()
+            p.terminate()
+            try:
+                p.wait(timeout=1)
+            except Exception:
+                p.kill()
+            if first_line:
+                cols = first_line.split("\t")
+                if len(cols) >= 4:
+                    best_contig = cols[2]
+                    start = max(1, int(cols[3]) - 5)
+                    for nm, ln, _ in self.contigs:
+                        if nm == best_contig:
+                            best_len = ln
+                            break
+        except Exception:
+            pass
+        return best_contig, start, min(best_len, start + 119)
+
+    def fetch_reference(self, contig, start, end):
+        if not self.has_ref:
+            return None
+        try:
+            out = subprocess.check_output(
+                [self.samtools, "faidx", self.ref_path, f"{contig}:{start}-{end}"],
+                text=True, stderr=subprocess.DEVNULL,
+            )
+            seq = "".join(l.strip() for l in out.splitlines() if not l.startswith(">")).upper()
+            return seq
+        except Exception:
+            return None
+
+    def fetch_reads(self, contig, start, end, max_reads=400):
+        reads = []
+        cmd = [self.samtools, "view", "-F", "2308", self.bam_path]  # skip unmapped/secondary/supplementary
+        if self.indexed:
+            cmd.append(f"{contig}:{start}-{end}")
+        try:
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            for line in p.stdout:
+                cols = line.rstrip("\n").split("\t")
+                if len(cols) < 11:
+                    continue
+                if not self.indexed and cols[2] != contig:
+                    continue
+                pos = int(cols[3])
+                if not self.indexed and pos > end:
+                    break
+                cigar = cols[5]
+                if cigar == "*":
+                    continue
+                r = AlignedRead(cols[0], int(cols[1]), pos, int(cols[4]), cigar, int(cols[8]), cols[9], cols[10])
+                if r.end >= start and r.start <= end:
+                    reads.append(r)
+                    if len(reads) >= max_reads:
+                        break
+            p.terminate()
+            try:
+                p.wait(timeout=1)
+            except Exception:
+                p.kill()
+        except Exception:
+            pass
+        reads.sort(key=lambda r: (r.start, -r.end))
+        return reads
+
+
+def create_demo_bam():
+    """Generate a rich, realistic synthetic indexed BAM + FASTA in /tmp for instant demo!"""
+    tmp_dir = tempfile.mkdtemp(prefix="bam_tui_demo_")
+    fa_path = os.path.join(tmp_dir, "demo_ref.fa")
+    sam_path = os.path.join(tmp_dir, "demo.sam")
+    bam_path = os.path.join(tmp_dir, "demo.bam")
+
+    rng = random.Random(42)
+    contig = "chr1_demo_gene"
+    ref_len = 2400
+    bases = ["A", "C", "G", "T"]
+    # Build deterministic reference with realistic start codon ATG at pos 1020
+    ref = [rng.choice(bases) for _ in range(ref_len)]
+    ref[1019:1022] = list("ATG")
+    ref[1040] = "A"  # Het SNP A->G (50%)
+    ref[1068] = "C"  # Hom SNP C->T (95%)
+    ref[1092:1095] = list("GCT")  # 3bp deletion in ~45% reads
+    ref[1112] = "T"  # 2bp insertion 'GA' in ~40% reads
+    ref_str = "".join(ref)
+
+    with open(fa_path, "w") as f:
+        f.write(f">{contig}\n")
+        for i in range(0, len(ref_str), 80):
+            f.write(ref_str[i : i + 80] + "\n")
+
+    lines = [
+        "@HD\tVN:1.6\tSO:coordinate",
+        f"@SQ\tSN:{contig}\tLN:{ref_len}",
+        "@SQ\tSN:chr2_plasmid\tLN:800",
+    ]
+
+    records = []
+    for idx in range(220):
+        pos = rng.randint(940, 1220)
+        rlen = rng.randint(75, 115)
+        if pos + rlen >= ref_len - 10:
+            continue
+        is_rev = rng.random() < 0.5
+        flag = 99 if not is_rev else 147
+        mapq = 60 if rng.random() > 0.08 else 0
+
+        # Occasional spliced read (10% of reads around 1140..1180)
+        if 1110 <= pos <= 1140 and rng.random() < 0.22:
+            left_l = 1145 - pos
+            intron = 35
+            right_l = max(20, rlen - left_l)
+            seq_l = list(ref_str[pos - 1 : pos - 1 + left_l])
+            seq_r = list(ref_str[pos - 1 + left_l + intron : pos - 1 + left_l + intron + right_l])
+            seq = seq_l + seq_r
+            cigar = f"{len(seq_l)}M{intron}N{len(seq_r)}M"
+            qual = "I" * len(seq)
+            records.append((pos, f"read_splice_{idx:03d}\t{flag}\t{contig}\t{pos}\t{mapq}\t{cigar}\t=\t{pos+150}\t220\t{''.join(seq)}\t{qual}"))
+            continue
+
+        seq = list(ref_str[pos - 1 : pos - 1 + rlen])
+        quals = [chr(33 + rng.randint(32, 40)) for _ in range(rlen)]
+        cigar = f"{rlen}M"
+
+        # Inject Het SNP at 1-based 1041 (index 1040)
+        if pos <= 1041 <= pos + rlen - 1 and rng.random() < 0.52:
+            seq[1041 - pos] = "G"
+        # Inject Hom SNP at 1-based 1069 (index 1068)
+        if pos <= 1069 <= pos + rlen - 1 and rng.random() < 0.94:
+            seq[1069 - pos] = "T"
+        # Occasional random low-Q sequencing error
+        if rng.random() < 0.35:
+            ei = rng.randint(0, rlen - 1)
+            seq[ei] = rng.choice([b for b in bases if b != seq[ei]])
+            quals[ei] = chr(33 + rng.randint(8, 16))
+
+        # 3bp deletion at 1-based 1093..1095
+        if pos < 1085 and pos + rlen > 1105 and rng.random() < 0.48:
+            d_off = 1093 - pos
+            seq = seq[:d_off] + seq[d_off + 3 :]
+            quals = quals[:d_off] + quals[d_off + 3 :]
+            cigar = f"{d_off}M3D{len(seq) - d_off}M"
+        # 2bp insertion after 1-based 1113
+        elif pos < 1106 and pos + rlen > 1122 and rng.random() < 0.42:
+            i_off = 1114 - pos
+            seq = seq[:i_off] + ["G", "A"] + seq[i_off:]
+            quals = quals[:i_off] + ["I", "I"] + quals[i_off:]
+            cigar = f"{i_off}M2I{len(seq) - i_off - 2}M"
+
+        records.append((pos, f"read_{idx:04d}\t{flag}\t{contig}\t{pos}\t{mapq}\t{cigar}\t=\t{pos+160}\t240\t{''.join(seq)}\t{''.join(quals)}"))
+
+    records.sort(key=lambda x: x[0])
+    with open(sam_path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+        for _, rec in records:
+            f.write(rec + "\n")
+
+    subprocess.run(["samtools", "view", "-bS", sam_path, "-o", bam_path], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["samtools", "index", bam_path], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["samtools", "faidx", fa_path], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return tmp_dir, bam_path, fa_path
+
+
+# --- Pileup & Packing Engine ---
+
+def pack_reads(reads, gap=2):
+    """IGV-style greedy interval packing of reads into non-overlapping visual rows."""
+    rows = []     # list of list[AlignedRead]
+    row_ends = [] # rightmost genomic end of each row
+    for r in reads:
+        placed = False
+        for i, end_pos in enumerate(row_ends):
+            if r.start > end_pos + gap:
+                rows[i].append(r)
+                row_ends[i] = r.end
+                placed = True
+                break
+        if not placed:
+            rows.append([r])
+            row_ends.append(r.end)
+    return rows
+
+
+def build_window_data(bam_src, contig, start, bp_per_col, n_cols):
+    """Fetch reads, reference/consensus, per-column pileup counts, SNPs, and packed rows."""
+    span = max(1, int(bp_per_col * n_cols))
+    end = start + span - 1
+    reads = bam_src.fetch_reads(contig, start, end, max_reads=350)
+    ref_seq = bam_src.fetch_reference(contig, start, end)
+
+    # Pre-parse alignments for reads
+    parsed = []
+    # Column-binned pileup stats (length = n_cols)
+    col_counts = [collections.Counter() for _ in range(n_cols)]
+    col_ins = [0] * n_cols
+    col_qsum = [0] * n_cols
+    col_qn = [0] * n_cols
+
+    for r in reads:
+        al, ins = parse_read_alignment(r, start, end)
+        parsed.append((r, al, ins))
+        for pos, (base, q) in al.items():
+            if base == "~":
+                continue
+            c = int((pos - start) / bp_per_col)
+            if 0 <= c < n_cols:
+                col_counts[c][base] += 1
+                if base in ("A", "C", "G", "T"):
+                    col_qsum[c] += q
+                    col_qn[c] += 1
+        for pos in ins:
+            c = int((pos - start) / bp_per_col)
+            if 0 <= c < n_cols:
+                col_ins[c] += 1
+
+    # Determine reference base per column (use FASTA if present, else majority consensus)
+    col_ref = []
+    for c in range(n_cols):
+        g_off = int(c * bp_per_col)
+        if ref_seq and g_off < len(ref_seq):
+            col_ref.append(ref_seq[g_off])
+        else:
+            dna_only = [(col_counts[c][b], b) for b in ("A", "C", "G", "T")]
+            best_n, best_b = max(dna_only)
+            col_ref.append(best_b if best_n > 0 else "N")
+
+    # Detect variant columns (non-ref allele >= 15% and >= 2 reads, or deletions/insertions >= 15%)
+    variant_cols = []
+    col_depths = []
+    for c in range(n_cols):
+        cnt = col_counts[c]
+        depth = sum(cnt[b] for b in ("A", "C", "G", "T", "-"))
+        col_depths.append(depth)
+        if depth >= 3:
+            rb = col_ref[c]
+            non_ref = sum(cnt[b] for b in ("A", "C", "G", "T", "-") if b != rb)
+            if (non_ref / depth >= 0.15 and non_ref >= 2) or (col_ins[c] / depth >= 0.15 and col_ins[c] >= 2):
+                variant_cols.append(c)
+
+    packed_rows = pack_reads([r for r, _, _ in parsed], gap=max(1, int(bp_per_col * 2)))
+    read_map = {id(r): (al, ins) for r, al, ins in parsed}
+
+    return {
+        "contig": contig,
+        "start": start,
+        "end": end,
+        "span": span,
+        "bp_per_col": bp_per_col,
+        "n_cols": n_cols,
+        "reads": reads,
+        "read_map": read_map,
+        "packed_rows": packed_rows,
+        "ref_seq": ref_seq,
+        "col_ref": col_ref,
+        "col_counts": col_counts,
+        "col_depths": col_depths,
+        "col_ins": col_ins,
+        "col_qmean": [(col_qsum[c] / col_qn[c]) if col_qn[c] > 0 else 0.0 for c in range(n_cols)],
+        "variant_cols": variant_cols,
+        "max_depth": max(col_depths) if col_depths else 0,
+        "mean_depth": (sum(col_depths) / max(1, len(col_depths))) if col_depths else 0.0,
+    }
+
+
+# --- TrueColor IGV Rendering ---
+
+def render_ruler(start, bp_per_col, n_cols, cursor_col):
+    chars = [" "] * n_cols
+    ticks = ["─"] * n_cols
+    step_cols = 15 if n_cols >= 60 else 10
+    for c in range(0, n_cols, step_cols):
+        pos = int(start + c * bp_per_col)
+        lbl = f"{pos:,}"
+        ticks[c] = "┬"
+        if c + len(lbl) < n_cols:
+            for k, ch in enumerate(lbl):
+                chars[c + k] = ch
+    if 0 <= cursor_col < n_cols:
+        ticks[cursor_col] = f"{C_CYAN}▼{C_MUTED}"
+    return (
+        f"{C_SUB}{''.join(chars)}{RST}",
+        f"{C_MUTED}{''.join(ticks)}{RST}",
+    )
+
+
+def render_ref_track(wdata, show_aa=False):
+    n_cols = wdata["n_cols"]
+    bp = wdata["bp_per_col"]
+    col_ref = wdata["col_ref"]
+
+    if bp <= 1.05:
+        ref_chars = [f"{BASE_FG.get(b, C_MUTED)}{BOLD}{b}{RST}" for b in col_ref]
+    else:
+        ref_chars = [f"{BASE_FG.get(b, C_MUTED)}▄{RST}" if b != "N" else f"{C_MUTED}·{RST}" for b in col_ref]
+
+    lines = ["".join(ref_chars)]
+
+    if show_aa and bp <= 1.05:
+        aa_cells = [" "] * n_cols
+        ref_str = "".join(col_ref)
+        # Align codons to genomic pos % 3 == 1
+        offset = (3 - ((wdata["start"] - 1) % 3)) % 3
+        for c in range(offset, n_cols - 2, 3):
+            cod = ref_str[c : c + 3]
+            aa = CODON_TABLE.get(cod, "?")
+            if aa == "M":
+                col = bg(34, 118, 56) + C_WHITE + BOLD
+            elif aa == "*":
+                col = bg(156, 38, 44) + C_WHITE + BOLD
+            else:
+                col = (bg(38, 46, 62) if ((c // 3) % 2 == 0) else bg(28, 34, 46)) + C_TEXT
+            aa_cells[c] = f"{col} {RST}"
+            aa_cells[c + 1] = f"{col}{aa}{RST}"
+            aa_cells[c + 2] = f"{col} {RST}"
+        lines.append("".join(aa_cells))
+    return lines
+
+
+def render_coverage_track(wdata, cov_h, cursor_col):
+    """Multi-row IGV stacked coverage track: gray bars that split into colored alleles on SNPs!"""
+    n_cols = wdata["n_cols"]
+    depths = wdata["col_depths"]
+    max_d = max(1, wdata["max_depth"])
+    counts = wdata["col_counts"]
+    col_ref = wdata["col_ref"]
+    var_set = set(wdata["variant_cols"])
+    col_ins = wdata["col_ins"]
+
+    # For variant columns, precompute cumulative stacked fractions of alleles
+    var_stacks = {}
+    for c in var_set:
+        cnt = counts[c]
+        tot = max(1, depths[c])
+        # Stack order: A, C, G, T, -
+        stack = []
+        acc = 0.0
+        for b in ("A", "C", "G", "T", "-"):
+            if cnt[b] > 0:
+                acc += cnt[b] / tot
+                col = BASE_FG[b] if b != "-" else fg(175, 185, 200)
+                stack.append((acc, col))
+        var_stacks[c] = stack
+
+    lines = []
+    for row in range(cov_h - 1, -1, -1):
+        row_parts = []
+        for c in range(n_cols):
+            d = depths[c]
+            h_frac = d / float(max_d)
+            cell_val = h_frac * cov_h - row
+            is_cur = (c == cursor_col)
+
+            if cell_val <= 0.0:
+                if row == cov_h - 1 and col_ins[c] >= 2 and d > 0 and (col_ins[c] / d) >= 0.15:
+                    row_parts.append(f"{C_PURPLE}▼{RST}")
+                elif is_cur:
+                    row_parts.append(f"{fg(44, 62, 82)}│{RST}")
+                else:
+                    row_parts.append(" ")
+                continue
+
+            ch = "█" if cell_val >= 1.0 else BLOCKS[max(1, min(8, int(cell_val * 8)))]
+            if c in var_stacks:
+                # Pick allele color at this vertical height inside the bar
+                bar_pos = min(1.0, (row + 0.5) / max(0.01, h_frac * cov_h))
+                col = fg(125, 138, 158)
+                for frac_hi, bcol in var_stacks[c]:
+                    if bar_pos <= frac_hi:
+                        col = bcol
+                        break
+            else:
+                col = fg(145, 162, 188) if is_cur else fg(104, 118, 140)
+            row_parts.append(f"{col}{ch}{RST}")
+        lines.append("".join(row_parts))
+    return lines
+
+
+def render_read_row(reads_in_row, wdata, color_mode, show_all_bases, cursor_col, is_selected):
+    """Render one packed row of aligned reads with IGV mismatch/indel/strand highlighting."""
+    n_cols = wdata["n_cols"]
+    start = wdata["start"]
+    bp = wdata["bp_per_col"]
+    col_ref = wdata["col_ref"]
+    read_map = wdata["read_map"]
+
+    cells = [f"{fg(40, 52, 68)}│{RST}" if c == cursor_col else " " for c in range(n_cols)]
+
+    for r in reads_in_row:
+        al, ins = read_map[id(r)]
+        c_start = max(0, int((r.start - start) / bp))
+        c_end = min(n_cols - 1, int((r.end - start) / bp))
+
+        low_mq = (r.mapq < 10)
+        if color_mode == "mapq":
+            if r.mapq >= 40:
+                body_bg, body_fg = bg(38, 72, 60), fg(120, 200, 160)
+            elif r.mapq >= 15:
+                body_bg, body_fg = bg(52, 64, 82), fg(140, 168, 200)
+            else:
+                body_bg, body_fg = BG_LOW_MAPQ, FG_LOW_MAPQ
+        else:
+            if low_mq:
+                body_bg, body_fg = BG_LOW_MAPQ, FG_LOW_MAPQ
+            elif r.is_rev:
+                body_bg, body_fg = BG_REV, FG_REV
+            else:
+                body_bg, body_fg = BG_FWD, FG_FWD
+
+        if is_selected:
+            body_bg = bg(64, 84, 116)
+
+        for c in range(c_start, c_end + 1):
+            # Gather bases in this column (1 base when bp==1, bin when zoomed out)
+            g0 = int(start + c * bp)
+            g1 = max(g0, int(start + (c + 1) * bp) - 1)
+
+            has_ins = any(p in ins for p in range(g0, g1 + 1))
+            if bp <= 1.05:
+                item = al.get(g0)
+                if item is None:
+                    continue
+                base, phred = item
+                rb = col_ref[c]
+                if base == "~":
+                    cells[c] = f"{C_MUTED}─{RST}"
+                    continue
+                if base == "-":
+                    cells[c] = f"{bg(22, 26, 34)}{C_WHITE}-{RST}"
+                    continue
+
+                is_mismatch = (rb != "N" and base != rb and base in BASE_FG)
+                if has_ins:
+                    cells[c] = f"{bg(132, 54, 198)}{C_WHITE}{BOLD}I{RST}"
+                elif is_mismatch:
+                    # Vivid IGV mismatch highlight (dimmed slightly if low Phred Q < 18)
+                    if phred < 18:
+                        cells[c] = f"{body_bg}{BASE_FG[base]}{base.lower()}{RST}"
+                    else:
+                        cells[c] = f"{BASE_BG[base]}{C_WHITE}{BOLD}{base}{RST}"
+                else:
+                    # Matching base
+                    if color_mode == "baseq":
+                        qcol = fg(110, 200, 140) if phred >= 30 else (fg(210, 185, 90) if phred >= 18 else fg(135, 90, 95))
+                        ch = base if show_all_bases else ("◂" if (r.is_rev and c == c_start) else ("▸" if (not r.is_rev and c == c_end) else "·"))
+                        cells[c] = f"{body_bg}{qcol}{ch}{RST}"
+                    else:
+                        if c == c_start and r.is_rev and not show_all_bases:
+                            ch = "◂"
+                        elif c == c_end and not r.is_rev and not show_all_bases:
+                            ch = "▸"
+                        else:
+                            ch = base if show_all_bases else " "
+                        cells[c] = f"{body_bg}{body_fg}{ch}{RST}"
+            else:
+                # Zoomed out: summarize bin (prioritize insertion, mismatch, deletion, splice, match)
+                mm_base = None
+                has_del = False
+                has_base = False
+                has_skip = False
+                for p in range(g0, g1 + 1):
+                    item = al.get(p)
+                    if not item:
+                        continue
+                    b, q = item
+                    if b == "~":
+                        has_skip = True
+                    elif b == "-":
+                        has_del = True
+                    else:
+                        has_base = True
+                        ref_idx = p - start
+                        rb = wdata["ref_seq"][ref_idx] if (wdata["ref_seq"] and 0 <= ref_idx < len(wdata["ref_seq"])) else col_ref[c]
+                        if rb != "N" and b != rb and b in BASE_FG and q >= 18:
+                            mm_base = b
+                if has_ins:
+                    cells[c] = f"{bg(132, 54, 198)}{C_WHITE}│{RST}"
+                elif mm_base:
+                    cells[c] = f"{BASE_BG[mm_base]}{C_WHITE}▎{RST}"
+                elif has_del:
+                    cells[c] = f"{bg(22, 26, 34)}{C_MUTED}-{RST}"
+                elif has_base:
+                    ch = "◂" if (c == c_start and r.is_rev) else ("▸" if (c == c_end and not r.is_rev) else " ")
+                    cells[c] = f"{body_bg}{body_fg}{ch}{RST}"
+                elif has_skip:
+                    cells[c] = f"{C_MUTED}─{RST}"
+
+    return "".join(cells)
+
+
+def render_frame(wdata, state, cols, rows):
+    cols = max(78, cols)
+    rows = max(20, rows)
+    inner_w = cols - 2
+    gutter_w = 9  # left track labels like "COV 48x │"
+    track_w = wdata["n_cols"]
+    cursor_col = max(0, min(track_w - 1, state["cursor_col"]))
+
+    # Top Header Bar (1 row)
+    bam_name = os.path.basename(state["bam_name"])
+    mode_lbl = {"strand": "STRAND +/-", "baseq": "BASE Q", "mapq": "MAPQ"}[state["color_mode"]]
+    ref_tag = f"{C_GREEN}FASTA{RST}" if state["has_ref"] else f"{C_YELLOW}CONSENSUS{RST}"
+    left_hdr = (
+        f" {bg(38, 92, 168)}{C_WHITE}{BOLD} BAM-TUI {RST} "
+        f"{C_TITLE}{bam_name}{RST}  "
+        f"{C_CYAN}{BOLD}{wdata['contig']}:{wdata['start']:,}-{wdata['end']:,}{RST} "
+        f"{C_SUB}({wdata['span']:,} bp){RST}"
+    )
+    right_hdr = (
+        f"{ref_tag}  {C_SUB}Depth:{RST} {C_TEXT}{BOLD}{wdata['mean_depth']:.1f}×{RST}  "
+        f"{C_SUB}SNPs:{RST} {C_ORANGE}{BOLD}{len(wdata['variant_cols'])}{RST}  "
+        f"{bg(42, 50, 66)}{C_TEXT} {mode_lbl} {RST}"
+    )
+    gap = max(1, cols - vis_len(left_hdr) - vis_len(right_hdr) - 1)
+    top_bar = pad_vis(left_hdr + (" " * gap) + right_hdr, cols)
+
+    # Track Box lines
+    box_lines = []
+
+    # 1. Ruler
+    r_nums, r_ticks = render_ruler(wdata["start"], wdata["bp_per_col"], track_w, cursor_col)
+    box_lines.append(f"{C_MUTED}{'POS':>7} │{RST}{r_nums}")
+    box_lines.append(f"{C_MUTED}{'':>7} ┼{RST}{r_ticks}")
+
+    # 2. Coverage Track (height 4-6 depending on terminal rows)
+    cov_h = 6 if rows >= 34 else (5 if rows >= 26 else 4)
+    cov_rows = render_coverage_track(wdata, cov_h, cursor_col)
+    for idx, cr in enumerate(cov_rows):
+        if idx == 0:
+            lbl = f"{wdata['max_depth']:>6d}×"
+        elif idx == cov_h - 1:
+            lbl = "     0×"
+        else:
+            lbl = "       "
+        box_lines.append(f"{C_SUB}{lbl} │{RST}{cr}")
+
+    # 3. Reference / Consensus (+ optional AA translation)
+    ref_lines = render_ref_track(wdata, show_aa=state["show_aa"])
+    ref_lbl = "REF" if state["has_ref"] else "CONS"
+    box_lines.append(f"{C_CYAN}{BOLD}{ref_lbl:>7}{RST}{C_MUTED} │{RST}{ref_lines[0]}")
+    if len(ref_lines) > 1:
+        box_lines.append(f"{C_GREEN}{'AA':>7}{RST}{C_MUTED} │{RST}{ref_lines[1]}")
+
+    # Divider between ref and reads
+    box_lines.append(f"{C_BORDER}{'─' * 8}┼{'─' * track_w}{RST}")
+
+    # 4. Aligned Reads Pileup (fills remaining terminal height!)
+    # Total rows = 1(top_bar) + 2(main box top/bot) + len(box_lines) + reads_h + 3(inspector box) + 1(footer)
+    reads_h = max(4, rows - 1 - 2 - len(box_lines) - 3 - 1)
+    packed = wdata["packed_rows"]
+    scroll_y = max(0, min(max(0, len(packed) - 1), state["scroll_y"]))
+    state["scroll_y"] = scroll_y
+
+    for i in range(reads_h):
+        ridx = scroll_y + i
+        if ridx < len(packed):
+            is_sel = (i == 0 and state["inspect_row"])
+            r_str = render_read_row(
+                packed[ridx], wdata, state["color_mode"], state["show_bases"], cursor_col, is_sel
+            )
+            lbl = f"{ridx + 1:>6d}"
+            box_lines.append(f"{C_MUTED}{lbl}  │{RST}{r_str}")
+        else:
+            box_lines.append(f"{C_MUTED}{'':>7} │{RST}" + (" " * track_w))
+
+    zoom_lbl = "1 bp/col (Base View)" if wdata["bp_per_col"] <= 1.05 else f"{wdata['bp_per_col']:.1f} bp/col"
+    pileup_box = make_box(
+        f"{C_TITLE}ALIGNMENT PILEUP{RST} {C_MUTED}({len(wdata['reads'])} reads, {len(packed)} rows, scroll {scroll_y+1}/{max(1, len(packed))}){RST}",
+        f"{C_CYAN}{zoom_lbl}{RST}",
+        box_lines,
+        cols,
+    )
+
+    # 5. Live Crosshair Base & Read Inspector Box (3 rows total)
+    c_pos = int(wdata["start"] + cursor_col * wdata["bp_per_col"])
+    cnt = wdata["col_counts"][cursor_col]
+    dep = wdata["col_depths"][cursor_col]
+    rb = wdata["col_ref"][cursor_col]
+    ins_n = wdata["col_ins"][cursor_col]
+    qm = wdata["col_qmean"][cursor_col]
+
+    # Build base count breakdown
+    bd_parts = []
+    for b in ("A", "C", "G", "T"):
+        if cnt[b] > 0:
+            pct = (100.0 * cnt[b] / dep) if dep > 0 else 0.0
+            tag = f"{BASE_FG[b]}{BOLD}{b}:{cnt[b]}({pct:.0f}%){RST}" if (b != rb and pct >= 15) else f"{BASE_FG[b]}{b}:{cnt[b]}{RST}"
+            bd_parts.append(tag)
+    if cnt["-"] > 0:
+        bd_parts.append(f"{C_WHITE}Del:{cnt['-']}{RST}")
+    if ins_n > 0:
+        bd_parts.append(f"{C_PURPLE}Ins:{ins_n}{RST}")
+    bd_str = "  ".join(bd_parts) if bd_parts else f"{C_MUTED}no coverage{RST}"
+
+    # Check if a read in top visible row covers cursor_col
+    read_note = ""
+    if scroll_y < len(packed):
+        for r in packed[scroll_y]:
+            if r.start <= c_pos <= r.end:
+                st_ch = "-" if r.is_rev else "+"
+                read_note = f"{C_SUB}TopRead:{RST} {C_TEXT}{r.qname}{RST} {C_MUTED}({st_ch} MQ={r.mapq} {r.cigar}){RST}"
+                break
+
+    insp_line = (
+        f" {C_CYAN}{BOLD}{wdata['contig']}:{c_pos:,}{RST}  "
+        f"{C_SUB}Ref:{RST}{BASE_FG.get(rb, C_MUTED)}{BOLD}{rb}{RST}  "
+        f"{C_SUB}Depth:{RST}{C_WHITE}{dep}×{RST}  "
+        f"{C_SUB}MeanQ:{RST}{C_TEXT}{qm:.0f}{RST}  "
+        f"{bd_str}"
+        + (f"   {read_note}" if read_note else "")
+    )
+    insp_box = make_box(
+        f"{C_TITLE}CURSOR INSPECTOR{RST}",
+        f"{C_GREEN}A{RST} {fg(76,162,255)}C{RST} {fg(246,172,52)}G{RST} {C_RED}T{RST} {C_PURPLE}I=Ins{RST} {C_WHITE}-=Del{RST}",
+        [insp_line],
+        cols,
+    )
+
+    # 6. Footer / Hotkeys or Prompt
+    if state.get("prompt_mode"):
+        footer = f" {bg(38, 92, 168)}{C_WHITE}{BOLD} JUMP TO (contig:pos or pos) {RST} {C_WHITE}{state['prompt_buf']}█{RST}  {C_MUTED}[Enter] Go  [Esc] Cancel{RST}"
+    elif state.get("contig_picker"):
+        footer = f" {bg(38, 92, 168)}{C_WHITE}{BOLD} CONTIG PICKER {RST} {C_SUB}[↑/↓] Select  [Enter] Jump  [Esc] Cancel{RST}"
+    else:
+        keys = (
+            f" {C_CYAN}[←/→]{C_SUB} Pan "
+            f"{C_CYAN}[↑/↓]{C_SUB} Scr "
+            f"{C_CYAN}[+/-]{C_SUB} Zoom "
+            f"{C_CYAN}[[/]]{C_SUB} Cur "
+            f"{C_CYAN}[N/P]{C_SUB} SNP "
+            f"{C_CYAN}[G]{C_SUB} Go "
+            f"{C_CYAN}[C]{C_SUB} Ctg "
+            f"{C_CYAN}[M]{C_SUB} Col "
+            f"{C_CYAN}[B]{C_SUB} Base "
+            f"{C_CYAN}[A]{C_SUB} AA "
+            f"{C_CYAN}[Q]{C_SUB} Quit{RST}"
+        )
+        msg = state.get("flash_msg", "")
+        if msg:
+            fgap = max(1, cols - vis_len(keys) - vis_len(msg) - 1)
+            footer = keys + (" " * fgap) + msg
+        else:
+            footer = keys
+
+    all_rows = ([top_bar] + pileup_box + insp_box + [pad_vis(footer, cols)])[:rows]
+
+    # Contig picker overlay if active
+    if state.get("contig_picker"):
+        contigs = state["contigs"]
+        pw = min(cols - 6, 56)
+        ph = min(rows - 6, max(6, len(contigs) + 3))
+        sel = state["contig_sel"]
+        c_lines = []
+        top_i = max(0, sel - (ph - 4))
+        for idx in range(top_i, min(len(contigs), top_i + ph - 2)):
+            nm, ln, mp = contigs[idx]
+            row_txt = f" {nm:<24} {ln:>10,} bp  {mp:>8,} reads "
+            if idx == sel:
+                c_lines.append(f"{bg(38, 92, 168)}{C_WHITE}{BOLD}{pad_vis(row_txt, pw - 2)}{RST}")
+            else:
+                c_lines.append(f"{C_TEXT}{row_txt}{RST}")
+        while len(c_lines) < ph - 2:
+            c_lines.append("")
+        pbox = make_box(f"{C_TITLE}SELECT CONTIG{RST}", f"{C_MUTED}{len(contigs)} total{RST}", c_lines, pw, C_CYAN)
+        y0 = max(2, (rows - len(pbox)) // 2)
+        x0 = max(2, (cols - pw) // 2)
+        for k, pline in enumerate(pbox):
+            if y0 + k < len(all_rows):
+                # Overlay cleanly by positioning via ANSI cursor
+                all_rows[y0 + k] = all_rows[y0 + k] + f"\x1b[{y0 + k + 1};{x0 + 1}H{pline}"
+
+    return SYNC_START + "\x1b[H" + "\r\n".join(r + "\x1b[K" for r in all_rows) + SYNC_END
+
+
+def parse_region_str(s, default_contig, contigs):
+    s = s.strip().replace(",", "")
+    if not s:
+        return None
+    if ":" in s:
+        ctg, rest = s.split(":", 1)
+        ctg = ctg.strip()
+    else:
+        ctg, rest = default_contig, s
+    # Validate contig name (prefix match allowed)
+    matched = None
+    for nm, ln, _ in contigs:
+        if nm == ctg:
+            matched = (nm, ln)
+            break
+    if not matched:
+        for nm, ln, _ in contigs:
+            if nm.lower().startswith(ctg.lower()):
+                matched = (nm, ln)
+                break
+    if not matched:
+        return None
+    if "-" in rest:
+        a, b = rest.split("-", 1)
+        p1, p2 = int(a), int(b)
+        return matched[0], max(1, min(p1, p2)), max(p1, p2), matched[1]
+    p1 = int(rest)
+    return matched[0], max(1, p1), None, matched[1]
+
+
+def main():
+    parser = argparse.ArgumentParser(description="bam-tui — Modern TrueColor Terminal BAM / DNA Viewer (IGV-Lite)")
+    parser.add_argument("bam", nargs="?", default=None, help="Path to sorted/indexed BAM (or SAM/CRAM)")
+    parser.add_argument("-r", "--ref", default=None, help="Optional reference FASTA file")
+    parser.add_argument("-g", "--region", default=None, help="Initial genomic region (e.g. chr1:1000-1120)")
+    parser.add_argument("--demo", action="store_true", help="Launch with a realistic synthetic BAM (SNPs, indels, splice)")
+    args = parser.parse_args()
+
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        print("bam-tui requires an interactive terminal (TTY).", file=sys.stderr)
+        sys.exit(1)
+
+    demo_dir = None
+    bam_path = args.bam
+    ref_path = args.ref
+
+    if args.demo or not bam_path:
+        demo_dir, bam_path, ref_path = create_demo_bam()
+
+    try:
+        bam_src = BamSource(bam_path, ref_path)
+    except Exception as e:
+        print(f"Error opening BAM: {e}", file=sys.stderr)
+        if demo_dir:
+            shutil.rmtree(demo_dir, ignore_errors=True)
+        sys.exit(1)
+
+    # Initial region
+    contig, start, end = bam_src.default_region()
+    if demo_dir:
+        contig, start, end = "chr1_demo_gene", 1015, 1135
+    if args.region:
+        parsed_reg = parse_region_str(args.region, contig, bam_src.contigs)
+        if parsed_reg:
+            contig, start, reg_end, _ = parsed_reg
+            if reg_end:
+                end = reg_end
+
+    zoom_levels = [1.0, 2.0, 4.0, 8.0, 16.0, 40.0, 100.0, 250.0]
+    zoom_idx = 0
+
+    state = {
+        "bam_name": "DEMO (chr1_demo_gene.bam)" if demo_dir else bam_path,
+        "has_ref": bam_src.has_ref,
+        "contigs": bam_src.contigs,
+        "contig_picker": False,
+        "contig_sel": 0,
+        "color_mode": "strand",  # strand | baseq | mapq
+        "show_bases": False,
+        "show_aa": False,
+        "scroll_y": 0,
+        "cursor_col": 25,
+        "inspect_row": False,
+        "prompt_mode": False,
+        "prompt_buf": "",
+        "flash_msg": f"{C_GREEN}Loaded DEMO BAM (SNPs @ 1041, 1069 • Del @ 1093 • Ins @ 1113){RST}" if demo_dir else "",
+    }
+
+    def get_contig_len(cname):
+        for nm, ln, _ in bam_src.contigs:
+            if nm == cname:
+                return ln
+        return 10_000_000
+
+    fd = sys.stdin.fileno()
+    old_term = termios.tcgetattr(fd)
+    stop_flag = [False]
+
+    def _sig(_s, _f):
+        stop_flag[0] = True
+
+    signal.signal(signal.SIGINT, _sig)
+    signal.signal(signal.SIGTERM, _sig)
+
+    try:
+        tty.setcbreak(fd)
+        os.write(sys.stdout.fileno(), b"\x1b[?1049h\x1b[?25l\x1b[2J")
+
+        dirty = True
+        wdata = None
+        last_cols, last_rows = 0, 0
+
+        while not stop_flag[0]:
+            sz = shutil.get_terminal_size((120, 34))
+            cols, rows = max(78, sz.columns), max(20, sz.lines)
+            track_w = max(20, cols - 2 - 9)
+
+            if cols != last_cols or rows != last_rows or dirty or wdata is None:
+                last_cols, last_rows = cols, rows
+                bp_per_col = zoom_levels[zoom_idx]
+                ctg_len = get_contig_len(contig)
+                start = max(1, min(max(1, ctg_len - int(bp_per_col * 10)), start))
+                wdata = build_window_data(bam_src, contig, start, bp_per_col, track_w)
+                state["cursor_col"] = max(0, min(track_w - 1, state["cursor_col"]))
+                dirty = False
+
+            frame = render_frame(wdata, state, cols, rows)
+            os.write(sys.stdout.fileno(), frame.encode("utf-8", errors="replace"))
+
+            # Wait for keypress (event-driven -> 0% idle CPU!)
+            rlist, _, _ = select.select([fd], [], [], 0.25)
+            if not rlist:
+                continue
+
+            ch = os.read(fd, 16)
+            state["flash_msg"] = ""
+
+            # Prompt input mode ([G] GoTo)
+            if state["prompt_mode"]:
+                if ch in (b"\x1b", b"\x03"):
+                    state["prompt_mode"] = False
+                    state["prompt_buf"] = ""
+                elif ch in (b"\r", b"\n"):
+                    res = parse_region_str(state["prompt_buf"], contig, bam_src.contigs)
+                    state["prompt_mode"] = False
+                    state["prompt_buf"] = ""
+                    if res:
+                        contig, p1, p2, _ = res
+                        start = p1
+                        if p2 and p2 > p1:
+                            need_bp = (p2 - p1) / float(track_w)
+                            zoom_idx = min(range(len(zoom_levels)), key=lambda i: abs(zoom_levels[i] - need_bp))
+                        state["scroll_y"] = 0
+                        dirty = True
+                    else:
+                        state["flash_msg"] = f"{C_RED}Invalid region{RST}"
+                elif ch in (b"\x7f", b"\x08"):
+                    state["prompt_buf"] = state["prompt_buf"][:-1]
+                else:
+                    try:
+                        txt = ch.decode("ascii")
+                        if all(32 <= ord(c) < 127 for c in txt):
+                            state["prompt_buf"] += txt
+                    except UnicodeDecodeError:
+                        pass
+                continue
+
+            # Contig picker mode ([C])
+            if state["contig_picker"]:
+                if ch in (b"\x1b", b"c", b"C", b"q", b"Q"):
+                    state["contig_picker"] = False
+                elif ch in (b"\x1b[A", b"k"):
+                    state["contig_sel"] = max(0, state["contig_sel"] - 1)
+                elif ch in (b"\x1b[B", b"j"):
+                    state["contig_sel"] = min(len(bam_src.contigs) - 1, state["contig_sel"] + 1)
+                elif ch in (b"\r", b"\n"):
+                    contig = bam_src.contigs[state["contig_sel"]][0]
+                    start = 1
+                    state["scroll_y"] = 0
+                    state["contig_picker"] = False
+                    dirty = True
+                continue
+
+            # Normal navigation hotkeys
+            if ch in (b"q", b"Q", b"\x03"):
+                break
+            elif ch in (b"\x1b[C", b"l"):  # Pan right
+                step = max(1, int(wdata["span"] * 0.22))
+                start += step
+                dirty = True
+            elif ch in (b"\x1b[D", b"h"):  # Pan left
+                step = max(1, int(wdata["span"] * 0.22))
+                start = max(1, start - step)
+                dirty = True
+            elif ch == b"L":  # Fast pan right (full page)
+                start += max(1, int(wdata["span"] * 0.85))
+                dirty = True
+            elif ch == b"H":  # Fast pan left (full page)
+                start = max(1, start - max(1, int(wdata["span"] * 0.85)))
+                dirty = True
+            elif ch in (b"\x1b[B", b"j"):  # Scroll reads down
+                state["scroll_y"] += 2
+            elif ch in (b"\x1b[A", b"k"):  # Scroll reads up
+                state["scroll_y"] = max(0, state["scroll_y"] - 2)
+            elif ch in (b"+", b"="):  # Zoom in (centered on cursor)
+                if zoom_idx > 0:
+                    center_pos = int(wdata["start"] + state["cursor_col"] * wdata["bp_per_col"])
+                    zoom_idx -= 1
+                    new_bp = zoom_levels[zoom_idx]
+                    start = max(1, int(center_pos - state["cursor_col"] * new_bp))
+                    dirty = True
+            elif ch in (b"-", b"_"):  # Zoom out (centered on cursor)
+                if zoom_idx < len(zoom_levels) - 1:
+                    center_pos = int(wdata["start"] + state["cursor_col"] * wdata["bp_per_col"])
+                    zoom_idx += 1
+                    new_bp = zoom_levels[zoom_idx]
+                    start = max(1, int(center_pos - state["cursor_col"] * new_bp))
+                    dirty = True
+            elif ch == b"]":
+                state["cursor_col"] = min(track_w - 1, state["cursor_col"] + 1)
+            elif ch == b"[":
+                state["cursor_col"] = max(0, state["cursor_col"] - 1)
+            elif ch in (b"n", b"N"):  # Jump cursor to next SNP/variant in view (or pan forward)
+                vcols = wdata["variant_cols"]
+                nxt = [c for c in vcols if c > state["cursor_col"]]
+                if nxt:
+                    state["cursor_col"] = nxt[0]
+                    state["flash_msg"] = f"{C_ORANGE}SNP @ {int(wdata['start'] + nxt[0]*wdata['bp_per_col']):,}{RST}"
+                elif vcols:
+                    state["cursor_col"] = vcols[0]
+                    state["flash_msg"] = f"{C_ORANGE}Wrapped to SNP @ {int(wdata['start'] + vcols[0]*wdata['bp_per_col']):,}{RST}"
+                else:
+                    start += max(1, int(wdata["span"] * 0.8))
+                    dirty = True
+            elif ch in (b"p", b"P"):  # Jump cursor to previous SNP/variant
+                vcols = wdata["variant_cols"]
+                prv = [c for c in vcols if c < state["cursor_col"]]
+                if prv:
+                    state["cursor_col"] = prv[-1]
+                    state["flash_msg"] = f"{C_ORANGE}SNP @ {int(wdata['start'] + prv[-1]*wdata['bp_per_col']):,}{RST}"
+                elif vcols:
+                    state["cursor_col"] = vcols[-1]
+            elif ch in (b"m", b"M"):
+                modes = ["strand", "baseq", "mapq"]
+                state["color_mode"] = modes[(modes.index(state["color_mode"]) + 1) % len(modes)]
+                state["flash_msg"] = f"{C_CYAN}Color mode: {state['color_mode'].upper()}{RST}"
+            elif ch in (b"b", b"B"):
+                state["show_bases"] = not state["show_bases"]
+                state["flash_msg"] = f"{C_CYAN}Show all bases: {'ON' if state['show_bases'] else 'Mismatches only'}{RST}"
+            elif ch in (b"a", b"A"):
+                state["show_aa"] = not state["show_aa"]
+                state["flash_msg"] = f"{C_GREEN}Amino acid track: {'ON' if state['show_aa'] else 'OFF'}{RST}"
+            elif ch in (b"g", b"G"):
+                state["prompt_mode"] = True
+                state["prompt_buf"] = ""
+            elif ch in (b"c", b"C"):
+                state["contig_picker"] = True
+                for i, (nm, _, _) in enumerate(bam_src.contigs):
+                    if nm == contig:
+                        state["contig_sel"] = i
+                        break
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_term)
+        os.write(sys.stdout.fileno(), b"\x1b[?25h\x1b[?1049l")
+        if demo_dir:
+            shutil.rmtree(demo_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
