@@ -1,0 +1,2114 @@
+#!/usr/bin/python3
+"""
+mic-tui v2 — Full-Screen TrueColor Terminal Audio Studio & Room Placement Analyzer
+Switchable Live Views:
+  [1] Studio      — VU Meter + 20Hz-16kHz Log Spectrum + Level History + Quality Grade
+  [2] Room Radar  — Live Cardioid Polar Desk Map + Proximity/Axis Tracker + Clap RT60 Test
+  [3] Spectrogram — Half-Block TrueColor Waterfall Heat-Map + Braille Oscilloscope
+  [4] Recorder    — Full-Length WAV Recorder (~/Recordings) + Take A vs. Take B Comparator
+"""
+
+import argparse
+import collections
+import datetime
+import math
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+import tty
+import wave
+
+import numpy as np
+
+RODE_NODE_NAME = "alsa_input.usb-RODE_Microphones_RODE_NT-USB-00.analog-stereo"
+EE_NODE_NAME = "easyeffects_source"
+EE_PRESET_NAME = "RODE-NT-USB-Studio"
+RECORDINGS_DIR = os.path.expanduser("~/Recordings")
+
+SAMPLE_RATE = 48000
+CHANNELS = 2
+BYTES_PER_FRAME = 4
+CHUNK_MS = 40
+CHUNK_BYTES = (SAMPLE_RATE * BYTES_PER_FRAME * CHUNK_MS) // 1000
+FFT_SIZE = 4096
+
+# ANSI 24-bit helpers
+RST = "\x1b[0m"
+BOLD = "\x1b[1m"
+DIM = "\x1b[2m"
+
+
+def fg(r, g, b):
+    return f"\x1b[38;2;{int(r)};{int(g)};{int(b)}m"
+
+
+def bg(r, g, b):
+    return f"\x1b[48;2;{int(r)};{int(g)};{int(b)}m"
+
+
+C_BORDER = fg(66, 78, 98)
+C_TITLE = fg(235, 241, 248) + BOLD
+C_SUB = fg(135, 148, 168)
+C_MUTED = fg(95, 108, 128)
+C_TEXT = fg(224, 231, 240)
+C_GREEN = fg(82, 214, 115)
+C_LIME = fg(138, 224, 92)
+C_YELLOW = fg(247, 204, 72)
+C_ORANGE = fg(250, 144, 52)
+C_RED = fg(255, 86, 92)
+C_CYAN = fg(78, 198, 255)
+C_VIOLET = fg(174, 134, 255)
+C_WHITE = fg(250, 252, 255)
+
+BLOCKS = " ▁▂▃▄▅▆▇█"
+HBLOCKS = " ▏▎▍▌▋▊▉█"
+
+BIG_GRADES = {
+    "A+": [
+        " █████╗    ▄  ",
+        "██╔══██╗ █████",
+        "███████║   ▀  ",
+        "██╔══██║      ",
+        "██║  ██║      ",
+    ],
+    "A": [
+        " █████╗ ",
+        "██╔══██╗",
+        "███████║",
+        "██╔══██║",
+        "██║  ██║",
+    ],
+    "B": [
+        "██████╗ ",
+        "██╔══██╗",
+        "██████╔╝",
+        "██╔══██╗",
+        "██████╔╝",
+    ],
+    "C": [
+        " ██████╗",
+        "██╔════╝",
+        "██║     ",
+        "██║     ",
+        "╚██████╗",
+    ],
+    "D": [
+        "██████╗ ",
+        "██╔══██╗",
+        "██║  ██║",
+        "██║  ██║",
+        "██████╔╝",
+    ],
+    "--": [
+        "        ",
+        "        ",
+        " ━━  ━━ ",
+        "        ",
+        "        ",
+    ],
+}
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def vis_len(s):
+    return len(ANSI_RE.sub("", s))
+
+
+def pad_vis(s, width, align="left"):
+    vl = vis_len(s)
+    if vl >= width:
+        out = []
+        count = 0
+        i = 0
+        while i < len(s) and count < width:
+            if s[i] == "\x1b":
+                m = ANSI_RE.match(s, i)
+                if m:
+                    out.append(m.group(0))
+                    i = m.end()
+                    continue
+            out.append(s[i])
+            count += 1
+            i += 1
+        out.append(RST)
+        return "".join(out)
+    diff = width - vl
+    if align == "right":
+        return (" " * diff) + s
+    if align == "center":
+        l = diff // 2
+        return (" " * l) + s + (" " * (diff - l))
+    return s + (" " * diff)
+
+
+def make_box(title, right_title, content_lines, width, border_color=C_BORDER):
+    inner_w = max(2, width - 2)
+    t_vis = vis_len(title)
+    r_vis = vis_len(right_title)
+    if right_title:
+        dash_count = max(1, inner_w - t_vis - r_vis - 6)
+        top = (
+            f"{border_color}╭─{RST} {title} "
+            f"{border_color}{'─' * dash_count}{RST} {right_title} {border_color}─╮{RST}"
+        )
+        if vis_len(top) != width:
+            hdr = pad_vis(f"{title}  {right_title}", inner_w - 2)
+            top = f"{border_color}╭─{RST}{hdr}{border_color}─╮{RST}"
+    else:
+        dash_count = max(1, inner_w - t_vis - 3)
+        top = f"{border_color}╭─{RST} {title} {border_color}{'─' * dash_count}╮{RST}"
+        if vis_len(top) != width:
+            hdr = pad_vis(title, inner_w - 2)
+            top = f"{border_color}╭─{RST}{hdr}{border_color}─╮{RST}"
+
+    rows = [top]
+    for line in content_lines:
+        rows.append(f"{border_color}│{RST}{pad_vis(line, inner_w)}{border_color}│{RST}")
+    rows.append(f"{border_color}╰{'─' * inner_w}╯{RST}")
+    return rows
+
+
+# 2x4 Unicode Braille high-res pixel canvas
+BRAILLE_BITS = (
+    (0x01, 0x08),
+    (0x02, 0x10),
+    (0x04, 0x20),
+    (0x40, 0x80),
+)
+
+
+class BrailleCanvas:
+    def __init__(self, char_w, char_h):
+        self.cw = max(1, char_w)
+        self.ch = max(1, char_h)
+        self.pw = self.cw * 2
+        self.ph = self.ch * 4
+        self.bits = [[0] * self.cw for _ in range(self.ch)]
+        self.colors = [[None] * self.cw for _ in range(self.ch)]
+        self.text_overlay = {}  # (cx, cy) -> (char, color)
+
+    def set_px(self, x, y, color=None):
+        ix = int(round(x))
+        iy = int(round(y))
+        if 0 <= ix < self.pw and 0 <= iy < self.ph:
+            cx, rx = divmod(ix, 2)
+            cy, ry = divmod(iy, 4)
+            self.bits[cy][cx] |= BRAILLE_BITS[ry][rx]
+            if color is not None:
+                self.colors[cy][cx] = color
+
+    def line(self, x0, y0, x1, y1, color=None):
+        steps = max(1, int(max(abs(x1 - x0), abs(y1 - y0))))
+        for i in range(steps + 1):
+            t = i / steps
+            self.set_px(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, color)
+
+    def put_text(self, cx, cy, text, color=C_TEXT):
+        if not (0 <= cy < self.ch):
+            return
+        for k, ch in enumerate(text):
+            tx = cx + k
+            if 0 <= tx < self.cw:
+                self.text_overlay[(tx, cy)] = (ch, color)
+
+    def render(self):
+        rows = []
+        for cy in range(self.ch):
+            parts = []
+            for cx in range(self.cw):
+                if (cx, cy) in self.text_overlay:
+                    ch, col = self.text_overlay[(cx, cy)]
+                    parts.append(f"{col}{ch}{RST}")
+                else:
+                    b = self.bits[cy][cx]
+                    if b:
+                        col = self.colors[cy][cx] or C_CYAN
+                        parts.append(f"{col}{chr(0x2800 + b)}{RST}")
+                    else:
+                        parts.append(" ")
+            rows.append("".join(parts))
+        return rows
+
+
+# Smooth plasma/magma heat palette for waterfall spectrogram
+HEAT_STOPS = (
+    (0.00, (14, 17, 28)),
+    (0.22, (46, 22, 98)),
+    (0.45, (145, 34, 128)),
+    (0.68, (232, 92, 54)),
+    (0.86, (252, 198, 62)),
+    (1.00, (255, 255, 238)),
+)
+
+
+def heat_rgb(v):
+    v = max(0.0, min(1.0, float(v)))
+    for i in range(len(HEAT_STOPS) - 1):
+        t0, c0 = HEAT_STOPS[i]
+        t1, c1 = HEAT_STOPS[i + 1]
+        if v <= t1:
+            f = (v - t0) / max(1e-6, t1 - t0)
+            return (
+                int(c0[0] + (c1[0] - c0[0]) * f),
+                int(c0[1] + (c1[1] - c0[1]) * f),
+                int(c0[2] + (c1[2] - c0[2]) * f),
+            )
+    return HEAT_STOPS[-1][1]
+
+
+def find_sources():
+    rode = {"id": "@DEFAULT_AUDIO_SOURCE@", "target": None, "label": "Default Mic", "found": False}
+    ee = {"id": None, "target": EE_NODE_NAME, "label": "EasyEffects Mic", "found": False}
+    try:
+        out = subprocess.check_output(["wpctl", "status"], text=True, stderr=subprocess.DEVNULL)
+        in_sources = False
+        for line in out.splitlines():
+            if "Sources:" in line:
+                in_sources = True
+                continue
+            if in_sources:
+                if "Source endpoints:" in line or "Streams:" in line or "Video" in line:
+                    break
+                m_rode = re.search(r"(\d+)\.\s+RODE NT-USB", line)
+                if m_rode:
+                    rode = {"id": m_rode.group(1), "target": RODE_NODE_NAME, "label": "RØDE NT-USB", "found": True}
+                m_ee = re.search(r"(\d+)\.\s+EasyEffects Source", line)
+                if m_ee:
+                    ee = {"id": m_ee.group(1), "target": EE_NODE_NAME, "label": "EasyEffects Mic", "found": True}
+    except Exception:
+        pass
+    return rode, ee
+
+
+def get_source_volume(source_id):
+    try:
+        out = subprocess.check_output(["wpctl", "get-volume", source_id], text=True, stderr=subprocess.DEVNULL)
+        m = re.search(r"Volume:\s+([0-9.]+)", out)
+        muted = "[MUTED]" in out
+        if m:
+            return float(m.group(1)), muted
+    except Exception:
+        pass
+    return 0.70, False
+
+
+def set_source_volume(source_id, vol):
+    try:
+        vol = max(0.10, min(1.00, float(vol)))
+        subprocess.run(
+            ["wpctl", "set-volume", source_id, f"{vol:.2f}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def placement_verdict(recent_peak_db, clipped_now):
+    if clipped_now or recent_peak_db >= -1.0:
+        return ("CLIPPING!", "Back off or press [-] to lower gain", C_RED)
+    if recent_peak_db >= -6.0:
+        return ("Too Hot / Close", "Step back ~5 cm or lower gain", C_ORANGE)
+    if recent_peak_db >= -20.0:
+        return ("Sweet Spot!", "Ideal level (-20 to -6 dBFS)", C_GREEN)
+    if recent_peak_db >= -35.0:
+        return ("Quiet / Far", "Move closer (15-20 cm) or press [+]", C_YELLOW)
+    return ("Room Floor", "Face gold dot at 15-20 cm", C_SUB)
+
+
+def compute_quality_score(snr_db, speech_peak_db, speech_rumble_pct, clarity_pct, clip_count):
+    if snr_db is None or speech_peak_db is None:
+        return None, "--", C_MUTED
+
+    if snr_db >= 35.0:
+        snr_pts = 45.0
+    elif snr_db >= 25.0:
+        snr_pts = 32.0 + (snr_db - 25.0) * 1.3
+    elif snr_db >= 15.0:
+        snr_pts = 15.0 + (snr_db - 15.0) * 1.7
+    else:
+        snr_pts = max(0.0, snr_db)
+
+    if -20.0 <= speech_peak_db <= -6.0:
+        lvl_pts = 25.0
+    elif -26.0 <= speech_peak_db < -20.0 or -6.0 < speech_peak_db <= -2.0:
+        lvl_pts = 19.0
+    elif speech_peak_db > -2.0:
+        lvl_pts = 8.0
+    else:
+        lvl_pts = 11.0
+
+    if speech_rumble_pct <= 5.0:
+        rmb_pts = 20.0
+    elif speech_rumble_pct <= 15.0:
+        rmb_pts = 20.0 - (speech_rumble_pct - 5.0) * 0.6
+    elif speech_rumble_pct <= 35.0:
+        rmb_pts = 14.0 - (speech_rumble_pct - 15.0) * 0.45
+    else:
+        rmb_pts = 3.0
+
+    if clarity_pct >= 3.0:
+        clr_pts = 10.0
+    elif clarity_pct >= 1.0:
+        clr_pts = 6.5 + (clarity_pct - 1.0) * 1.75
+    elif clarity_pct >= 0.3:
+        clr_pts = 4.5 + (clarity_pct - 0.3) * 2.85
+    else:
+        clr_pts = 3.5
+
+    score = snr_pts + lvl_pts + rmb_pts + clr_pts
+    if clip_count > 0:
+        score -= min(20.0, 10.0 + clip_count * 0.5)
+    score = int(round(max(0.0, min(100.0, score))))
+
+    if score >= 90:
+        return score, "A+", C_GREEN
+    if score >= 80:
+        return score, "A", C_LIME
+    if score >= 68:
+        return score, "B", C_YELLOW
+    if score >= 55:
+        return score, "C", C_ORANGE
+    return score, "D", C_RED
+
+
+def analyze_pcm_take(pcm_bytes, label="Take"):
+    """Full offline acoustic analysis for a recorded take (Take A/B or saved WAV)."""
+    raw_i16 = np.frombuffer(pcm_bytes[: (len(pcm_bytes) // 4) * 4], dtype=np.int16)
+    data = raw_i16.astype(np.float64) / 32768.0
+    left = data[0::2]
+    right = data[1::2]
+    mono = 0.5 * (left + right)
+    dur = len(mono) / SAMPLE_RATE
+
+    win = int(SAMPLE_RATE * 0.05)
+    n_fr = max(1, len(mono) // win)
+    frames = mono[: n_fr * win].reshape(n_fr, win)
+    f_rms = np.sqrt(np.mean(frames * frames, axis=1)) + 1e-12
+    f_db = 20.0 * np.log10(f_rms)
+
+    floor_db = float(np.percentile(f_db, 20))
+    sp_mask = f_db > max(floor_db + 8.5, -48.0)
+    if np.any(sp_mask):
+        sp_audio = frames[sp_mask].ravel()
+        sp_rms_db = float(20.0 * np.log10(np.sqrt(np.mean(sp_audio * sp_audio)) + 1e-12))
+        sp_peak_db = float(20.0 * np.log10(np.max(np.abs(sp_audio)) + 1e-12))
+        snr_db = max(0.0, sp_rms_db - floor_db)
+    else:
+        sp_audio = mono
+        sp_rms_db = floor_db
+        sp_peak_db = float(20.0 * np.log10(np.max(np.abs(mono)) + 1e-12))
+        snr_db = 0.0
+
+    # Spectrum on speech & noise
+    def band_pcts(seg):
+        if len(seg) < 256:
+            return 0.0, 0.0, 0.0
+        w = np.hanning(len(seg))
+        spec = np.abs(np.fft.rfft(seg * w)) ** 2
+        freqs = np.fft.rfftfreq(len(seg), 1.0 / SAMPLE_RATE)
+        tot = float(np.sum(spec[(freqs >= 12) & (freqs < 16000)])) + 1e-18
+        rmb = 100.0 * float(np.sum(spec[(freqs >= 12) & (freqs < 80)])) / tot
+        h50 = 100.0 * float(np.sum(spec[(freqs >= 44) & (freqs <= 56)])) / tot
+        clr = 100.0 * float(np.sum(spec[(freqs >= 2000) & (freqs < 6000)])) / tot
+        return rmb, h50, clr
+
+    sp_rmb, _, sp_clr = band_pcts(sp_audio)
+    nf_audio = frames[~sp_mask].ravel() if np.any(~sp_mask) else mono
+    nf_rmb, nf_h50, _ = band_pcts(nf_audio)
+
+    clips = int(np.sum(np.abs(raw_i16) >= 32760))
+    lufs_est = sp_rms_db - 0.7 if np.any(sp_mask) else floor_db - 0.7
+    score, grade, gcol = compute_quality_score(snr_db if np.any(sp_mask) else None, sp_peak_db, sp_rmb, sp_clr, clips)
+
+    return {
+        "label": label,
+        "duration": dur,
+        "snr_db": snr_db,
+        "floor_db": floor_db,
+        "peak_db": sp_peak_db,
+        "lufs": lufs_est,
+        "rumble_pct": nf_rmb,
+        "hum50_pct": nf_h50,
+        "clarity_pct": sp_clr,
+        "clips": clips,
+        "score": score if score is not None else 0,
+        "grade": grade,
+        "grade_color": gcol,
+        "wav_path": None,
+    }
+
+
+def analyze_clap_rt60(mono_samples):
+    """Estimate room RT60 reverb time & impulse decay curve from a 1-second clap capture."""
+    if len(mono_samples) < SAMPLE_RATE // 4:
+        return None
+    # High-pass out sub-120Hz rumble so desk thumps don't skew room reverb
+    spec = np.fft.rfft(mono_samples)
+    freqs = np.fft.rfftfreq(len(mono_samples), 1.0 / SAMPLE_RATE)
+    spec[(freqs < 150.0) | (freqs > 8000.0)] = 0.0
+    filt = np.fft.irfft(spec, n=len(mono_samples))
+
+    peak_idx = int(np.argmax(np.abs(filt)))
+    tail = filt[peak_idx : peak_idx + int(SAMPLE_RATE * 0.85)]
+    if len(tail) < int(SAMPLE_RATE * 0.25):
+        return None
+
+    # 10ms RMS envelope
+    step = int(SAMPLE_RATE * 0.01)
+    n_bins = len(tail) // step
+    env = np.array([math.sqrt(float(np.mean(tail[i * step : (i + 1) * step] ** 2)) + 1e-18) for i in range(n_bins)])
+    env_db = 20.0 * np.log10(env + 1e-12)
+    env_rel = env_db - env_db[0]
+
+    # Floor estimate from last 150ms
+    tail_floor = float(np.median(env_rel[-min(15, n_bins // 3) :]))
+    drop_avail = -tail_floor
+
+    # Linear regression over decay region (-5 dB down to max(-25 dB, tail_floor + 5 dB))
+    lo_target = max(-28.0, tail_floor + 5.0)
+    hi_target = -4.0
+    if lo_target >= hi_target - 4.0:
+        rt60 = 0.22
+    else:
+        times = np.arange(n_bins) * 0.01
+        # Find first index dropping below hi_target and first dropping below lo_target
+        i_start = next((i for i, v in enumerate(env_rel) if v <= hi_target), 0)
+        i_end = next((i for i, v in enumerate(env_rel[i_start:], i_start) if v <= lo_target), n_bins - 1)
+        if i_end - i_start >= 2:
+            t_seg = times[i_start : i_end + 1]
+            y_seg = env_rel[i_start : i_end + 1]
+            slope, _ = np.polyfit(t_seg, y_seg, 1)
+            if slope < -5.0:
+                rt60 = float(np.clip(-60.0 / slope, 0.08, 1.80))
+            else:
+                rt60 = 1.20
+        else:
+            rt60 = 0.14
+
+    if rt60 < 0.28:
+        rating, col, advice = "Tight / Studio-Like", C_GREEN, "Great acoustics! Very low echo."
+    elif rt60 < 0.48:
+        rating, col, advice = "Good Room", C_LIME, "Clean enough for calls & podcasts."
+    elif rt60 < 0.72:
+        rating, col, advice = "Noticeable Echo", C_YELLOW, "Move closer (15cm) or add soft wall/curtain."
+    else:
+        rating, col, advice = "Echoey / Reflective", C_RED, "Hard walls bouncing sound — get close & use RNNoise."
+
+    return {
+        "rt60": rt60,
+        "drop_db": drop_avail,
+        "rating": rating,
+        "color": col,
+        "advice": advice,
+        "curve": env_rel[: min(60, n_bins)].tolist(),
+        "timestamp": time.strftime("%H:%M:%S"),
+    }
+
+
+class AudioAnalyzer:
+    def __init__(self, target_name=None, n_spec_bins=64):
+        self.target_name = target_name
+        self.n_spec_bins = n_spec_bins
+        self.lock = threading.Lock()
+        self.running = False
+        self.proc = None
+        self.thread = None
+
+        self._fft_window = np.hanning(FFT_SIZE)
+        self._fft_freqs = np.fft.rfftfreq(FFT_SIZE, 1.0 / SAMPLE_RATE)
+        self._m_rumble = (self._fft_freqs >= 12.0) & (self._fft_freqs < 80.0)
+        self._m_hum50 = (self._fft_freqs >= 44.0) & (self._fft_freqs <= 56.0)
+        self._m_warmth = (self._fft_freqs >= 80.0) & (self._fft_freqs < 250.0)
+        self._m_body = (self._fft_freqs >= 250.0) & (self._fft_freqs < 2000.0)
+        self._m_clarity = (self._fft_freqs >= 2000.0) & (self._fft_freqs < 6000.0)
+        self._m_full = (self._fft_freqs >= 12.0) & (self._fft_freqs < 16000.0)
+
+        edges = np.geomspace(20.0, 16000.0, n_spec_bins + 1)
+        self._spec_masks = []
+        self._spec_centers = []
+        for i in range(n_spec_bins):
+            f_lo, f_hi = edges[i], edges[i + 1]
+            m = (self._fft_freqs >= f_lo) & (self._fft_freqs < f_hi)
+            if not np.any(m):
+                idx = int(np.argmin(np.abs(self._fft_freqs - math.sqrt(f_lo * f_hi))))
+                m = np.zeros_like(self._fft_freqs, dtype=bool)
+                m[idx] = True
+            self._spec_masks.append(m)
+            self._spec_centers.append(math.sqrt(f_lo * f_hi))
+
+        self._ring = np.zeros(FFT_SIZE, dtype=np.float64)
+        self._reset_unlocked()
+
+    def _reset_unlocked(self):
+        self.peak_db = -75.0
+        self.rms_db = -75.0
+        self.peak_hold_db = -75.0
+        self.peak_hold_time = 0.0
+        self.session_max_db = -75.0
+        self.clip_count = 0
+        self.clipped_until = 0.0
+        self.plosive_count = 0
+        self.plosive_until = 0.0
+
+        self.recent_peaks = collections.deque(maxlen=40)
+        self.rms_history = collections.deque(maxlen=240)
+        self.peak_history = collections.deque(maxlen=240)
+        self.speech_rms_hist = collections.deque(maxlen=80)
+        self.speech_peak_hist = collections.deque(maxlen=80)
+        self.waterfall = collections.deque(maxlen=120)
+
+        self.spec_db = np.full(self.n_spec_bins, -85.0, dtype=np.float64)
+        self.spec_hold = np.full(self.n_spec_bins, -85.0, dtype=np.float64)
+        self.latest_wave = np.zeros(512, dtype=np.float64)
+
+        self.noise_rumble_pct = 0.0
+        self.noise_hum50_pct = 0.0
+        self.speech_rumble_pct = 0.0
+        self.speech_clarity_pct = 0.0
+        self.proximity_ratio = 0.5  # warmth / (warmth + body)
+        self.est_distance_cm = 18.0
+        self.est_angle_deg = 0.0
+        self.dc_offset_pct = 0.0
+        self.lr_diff_db = 0.0
+        self.error = None
+
+        # Clap RT60 test state
+        self.clap_state = "IDLE"  # IDLE, ARMED, CAPTURING
+        self.clap_buf = []
+        self.clap_samples_left = 0
+        self.clap_result = None
+
+        # Short take recording (4s or 5s Take A/B)
+        self.take_active = False
+        self.take_label = ""
+        self.take_target_bytes = 0
+        self.take_buf = bytearray()
+        self.take_done_cb = None
+
+        # Full-length disk WAV recorder
+        self.disk_rec_active = False
+        self.disk_wf = None
+        self.disk_path = None
+        self.disk_start_time = 0.0
+        self.disk_bytes = 0
+
+    def start(self):
+        self.running = True
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_disk_recording()
+        self.running = False
+        proc = self.proc
+        if proc:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            self.proc = None
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=1.5)
+
+    def switch_target(self, new_target):
+        self.stop()
+        with self.lock:
+            self.target_name = new_target
+            self._ring[:] = 0.0
+            clap_saved = self.clap_result
+            self._reset_unlocked()
+            self.clap_result = clap_saved
+        self.start()
+
+    def reset_stats(self):
+        with self.lock:
+            self.peak_hold_db = -75.0
+            self.session_max_db = -75.0
+            self.clip_count = 0
+            self.plosive_count = 0
+            self.recent_peaks.clear()
+            self.speech_rms_hist.clear()
+            self.speech_peak_hist.clear()
+            self.speech_rumble_pct = 0.0
+            self.speech_clarity_pct = 0.0
+            self.spec_hold[:] = -85.0
+
+    def arm_clap_test(self):
+        with self.lock:
+            self.clap_state = "ARMED"
+            self.clap_buf = []
+            self.clap_samples_left = 0
+
+    def start_take(self, seconds, label, done_cb):
+        with self.lock:
+            if self.take_active:
+                return False
+            self.take_buf = bytearray()
+            self.take_label = label
+            self.take_target_bytes = int(SAMPLE_RATE * BYTES_PER_FRAME * seconds)
+            self.take_done_cb = done_cb
+            self.take_active = True
+            return True
+
+    def start_disk_recording(self, prefix="rode"):
+        with self.lock:
+            if self.disk_rec_active:
+                return None
+            os.makedirs(RECORDINGS_DIR, exist_ok=True)
+            ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            path = os.path.join(RECORDINGS_DIR, f"{prefix}_{ts}.wav")
+            wf = wave.open(path, "wb")
+            wf.setnchannels(CHANNELS)
+            wf.setsampwidth(2)
+            wf.setframerate(SAMPLE_RATE)
+            self.disk_wf = wf
+            self.disk_path = path
+            self.disk_start_time = time.monotonic()
+            self.disk_bytes = 0
+            self.disk_rec_active = True
+            return path
+
+    def stop_disk_recording(self):
+        with self.lock:
+            if not self.disk_rec_active:
+                return None, 0.0, 0
+            self.disk_rec_active = False
+            path = self.disk_path
+            dur = time.monotonic() - self.disk_start_time
+            nbytes = self.disk_bytes
+            try:
+                if self.disk_wf:
+                    self.disk_wf.close()
+            except Exception:
+                pass
+            self.disk_wf = None
+            self.disk_path = None
+            return path, dur, nbytes
+
+    def get_snapshot(self):
+        now = time.monotonic()
+        with self.lock:
+            recent_peak = max(self.recent_peaks) if self.recent_peaks else -75.0
+            if self.rms_history:
+                sorted_rms = sorted(self.rms_history)
+                floor_db = sorted_rms[max(0, int(len(sorted_rms) * 0.15))]
+            else:
+                floor_db = -75.0
+
+            snr_db = None
+            speech_peak = None
+            crest = None
+            lufs_est = None
+            if len(self.speech_rms_hist) >= 3:
+                sp_rms = float(np.percentile(list(self.speech_rms_hist), 75))
+                speech_peak = float(np.percentile(list(self.speech_peak_hist), 85))
+                snr_db = max(0.0, sp_rms - floor_db)
+                crest = max(0.0, speech_peak - sp_rms)
+                lufs_est = sp_rms - 0.7
+
+            score, grade, grade_color = compute_quality_score(
+                snr_db, speech_peak, self.speech_rumble_pct, self.speech_clarity_pct, self.clip_count
+            )
+
+            take_prog = 0.0
+            if self.take_active and self.take_target_bytes > 0:
+                take_prog = min(1.0, len(self.take_buf) / self.take_target_bytes)
+
+            disk_dur = (now - self.disk_start_time) if self.disk_rec_active else 0.0
+
+            return {
+                "peak_db": self.peak_db,
+                "rms_db": self.rms_db,
+                "peak_hold_db": self.peak_hold_db,
+                "recent_peak_db": recent_peak,
+                "session_max_db": self.session_max_db,
+                "floor_db": floor_db,
+                "snr_db": snr_db,
+                "crest_db": crest,
+                "lufs_est": lufs_est,
+                "noise_rumble_pct": self.noise_rumble_pct,
+                "noise_hum50_pct": self.noise_hum50_pct,
+                "speech_rumble_pct": self.speech_rumble_pct,
+                "speech_clarity_pct": self.speech_clarity_pct,
+                "proximity_ratio": self.proximity_ratio,
+                "est_distance_cm": self.est_distance_cm,
+                "est_angle_deg": self.est_angle_deg,
+                "dc_offset_pct": self.dc_offset_pct,
+                "lr_diff_db": self.lr_diff_db,
+                "spec_db": self.spec_db.copy(),
+                "spec_hold": self.spec_hold.copy(),
+                "spec_centers": self._spec_centers,
+                "waterfall": list(self.waterfall),
+                "latest_wave": self.latest_wave.copy(),
+                "rms_history": list(self.rms_history),
+                "peak_history": list(self.peak_history),
+                "score": score,
+                "grade": grade,
+                "grade_color": grade_color,
+                "clip_count": self.clip_count,
+                "clipped_now": now < self.clipped_until,
+                "plosive_count": self.plosive_count,
+                "plosive_now": now < self.plosive_until,
+                "clap_state": self.clap_state,
+                "clap_result": self.clap_result,
+                "take_active": self.take_active,
+                "take_label": self.take_label,
+                "take_progress": take_prog,
+                "disk_rec_active": self.disk_rec_active,
+                "disk_dur": disk_dur,
+                "disk_bytes": self.disk_bytes,
+                "disk_path": self.disk_path,
+                "error": self.error,
+            }
+
+    def _run(self):
+        cmd = [
+            "pw-cat", "--record",
+            "--format", "s16",
+            "--rate", str(SAMPLE_RATE),
+            "--channels", str(CHANNELS),
+            "--latency", f"{CHUNK_MS}ms",
+        ]
+        if self.target_name:
+            cmd.extend(["--target", self.target_name])
+        cmd.append("-")
+
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        except Exception as e:
+            with self.lock:
+                self.error = str(e)
+            return
+
+        win_sum = float(np.sum(self._fft_window)) / 2.0
+
+        while self.running and self.proc and self.proc.poll() is None:
+            buf = b""
+            while len(buf) < CHUNK_BYTES and self.running:
+                part = self.proc.stdout.read(CHUNK_BYTES - len(buf))
+                if not part:
+                    break
+                buf += part
+            if not buf or len(buf) < 4:
+                break
+
+            usable = buf[: (len(buf) // 4) * 4]
+            raw_i16 = np.frombuffer(usable, dtype=np.int16)
+            data = raw_i16.astype(np.float64) / 32768.0
+            left = data[0::2]
+            right = data[1::2]
+            mono = 0.5 * (left + right)
+
+            mx = float(np.max(np.abs(data)))
+            rms = float(np.sqrt(np.mean(mono * mono)))
+            clips = int(np.sum(np.abs(raw_i16) >= 32760))
+            dc_pct = float(abs(np.mean(mono)) * 100.0)
+
+            l_rms = float(np.sqrt(np.mean(left * left))) + 1e-12
+            r_rms = float(np.sqrt(np.mean(right * right))) + 1e-12
+            lr_diff = 20.0 * math.log10(l_rms / r_rms)
+
+            peak_db = max(-75.0, min(0.0, 20.0 * math.log10(mx) if mx > 1e-6 else -75.0))
+            rms_db = max(-75.0, min(0.0, 20.0 * math.log10(rms) if rms > 1e-6 else -75.0))
+
+            m_len = len(mono)
+            if m_len >= FFT_SIZE:
+                self._ring[:] = mono[-FFT_SIZE:]
+            else:
+                self._ring = np.roll(self._ring, -m_len)
+                self._ring[-m_len:] = mono
+
+            # Downsample latest chunk to 512 points for oscilloscope
+            wave_512 = np.interp(np.linspace(0, m_len - 1, 512), np.arange(m_len), mono)
+
+            mag = np.abs(np.fft.rfft(self._ring * self._fft_window)) / win_sum
+            pwr = mag * mag
+            total = float(np.sum(pwr[self._m_full])) + 1e-18
+            p_rumble = 100.0 * float(np.sum(pwr[self._m_rumble])) / total
+            p_hum50 = 100.0 * float(np.sum(pwr[self._m_hum50])) / total
+            p_warmth = 100.0 * float(np.sum(pwr[self._m_warmth])) / total
+            p_body = 100.0 * float(np.sum(pwr[self._m_body])) / total
+            p_clarity = 100.0 * float(np.sum(pwr[self._m_clarity])) / total
+
+            band_db = np.empty(self.n_spec_bins, dtype=np.float64)
+            for i, mask in enumerate(self._spec_masks):
+                val = math.sqrt(float(np.mean(pwr[mask])) + 1e-18)
+                band_db[i] = max(-85.0, min(0.0, 20.0 * math.log10(val + 1e-9)))
+
+            now = time.monotonic()
+            cb_to_call = None
+            recorded_bytes = None
+            clap_samples_ready = None
+
+            with self.lock:
+                self.peak_db = peak_db
+                self.rms_db = rms_db
+                self.latest_wave = wave_512
+                self.recent_peaks.append(peak_db)
+                self.rms_history.append(rms_db)
+                self.peak_history.append(peak_db)
+                self.dc_offset_pct = 0.85 * self.dc_offset_pct + 0.15 * dc_pct
+                self.lr_diff_db = 0.85 * self.lr_diff_db + 0.15 * lr_diff
+
+                up = band_db > self.spec_db
+                self.spec_db = np.where(up, 0.35 * self.spec_db + 0.65 * band_db, 0.72 * self.spec_db + 0.28 * band_db)
+                self.spec_hold = np.maximum(self.spec_db, self.spec_hold - 0.8)
+                self.waterfall.append(self.spec_db.copy())
+
+                if len(self.rms_history) >= 10:
+                    sorted_rms = sorted(self.rms_history)
+                    cur_floor = sorted_rms[max(0, int(len(sorted_rms) * 0.15))]
+                else:
+                    cur_floor = -60.0
+
+                is_speech = (rms_db > cur_floor + 8.5) and (rms_db > -48.0)
+
+                # Clap RT60 trigger & capture
+                if self.clap_state == "ARMED":
+                    if peak_db > max(-22.0, cur_floor + 20.0):
+                        self.clap_state = "CAPTURING"
+                        self.clap_buf = [mono.copy()]
+                        self.clap_samples_left = int(SAMPLE_RATE * 0.95) - len(mono)
+                elif self.clap_state == "CAPTURING":
+                    self.clap_buf.append(mono.copy())
+                    self.clap_samples_left -= len(mono)
+                    if self.clap_samples_left <= 0:
+                        self.clap_state = "IDLE"
+                        clap_samples_ready = np.concatenate(self.clap_buf)
+                        self.clap_buf = []
+
+                if is_speech:
+                    self.speech_rms_hist.append(rms_db)
+                    self.speech_peak_hist.append(peak_db)
+                    a_sp = 0.25 if self.speech_rumble_pct > 0 else 1.0
+                    self.speech_rumble_pct = (1 - a_sp) * self.speech_rumble_pct + a_sp * p_rumble
+                    self.speech_clarity_pct = (1 - a_sp) * self.speech_clarity_pct + a_sp * p_clarity
+
+                    # Proximity & estimated distance/angle heuristics for live Room Radar
+                    prox = p_warmth / max(1.0, p_warmth + p_body)
+                    self.proximity_ratio = 0.80 * self.proximity_ratio + 0.20 * prox
+                    # Combine speech peak & proximity into estimated distance (cm)
+                    # -10 dB -> ~10cm, -16 dB -> ~18cm, -28 dB -> ~35cm
+                    lvl_cm = max(6.0, min(55.0, 18.0 * (10.0 ** ((-15.5 - peak_db) / 28.0))))
+                    self.est_distance_cm = 0.78 * self.est_distance_cm + 0.22 * lvl_cm
+                    # Presence/clarity ratio hints at on-axis vs off-axis angle
+                    # High clarity (>2.5%) -> ~0-10 deg; low clarity (<0.3%) -> ~35-55 deg
+                    ang = max(0.0, min(55.0, 42.0 * math.exp(-p_clarity * 0.65)))
+                    self.est_angle_deg = 0.85 * self.est_angle_deg + 0.15 * ang
+
+                    # Plosive POP detection: sudden strong sub-80Hz burst during loud speech
+                    if peak_db > -18.0 and p_rumble > 35.0 and now > self.plosive_until:
+                        self.plosive_count += 1
+                        self.plosive_until = now + 1.2
+                else:
+                    a_nf = 0.15 if self.noise_rumble_pct > 0 else 1.0
+                    self.noise_rumble_pct = (1 - a_nf) * self.noise_rumble_pct + a_nf * p_rumble
+                    self.noise_hum50_pct = (1 - a_nf) * self.noise_hum50_pct + a_nf * p_hum50
+
+                if peak_db >= self.peak_hold_db or (now - self.peak_hold_time) > 1.6:
+                    self.peak_hold_db = peak_db
+                    self.peak_hold_time = now
+                else:
+                    self.peak_hold_db = max(peak_db, self.peak_hold_db - 0.6)
+
+                if peak_db > self.session_max_db:
+                    self.session_max_db = peak_db
+
+                if clips > 0:
+                    self.clip_count += clips
+                    self.clipped_until = now + 1.5
+
+                # Disk WAV stream
+                if self.disk_rec_active and self.disk_wf:
+                    try:
+                        self.disk_wf.writeframes(usable)
+                        self.disk_bytes += len(usable)
+                    except Exception:
+                        pass
+
+                # Short Take A/B capture
+                if self.take_active:
+                    self.take_buf.extend(usable)
+                    if len(self.take_buf) >= self.take_target_bytes:
+                        self.take_active = False
+                        recorded_bytes = bytes(self.take_buf[: self.take_target_bytes])
+                        cb_to_call = self.take_done_cb
+                        self.take_done_cb = None
+
+            if clap_samples_ready is not None:
+                res = analyze_clap_rt60(clap_samples_ready)
+                with self.lock:
+                    self.clap_result = res
+
+            if cb_to_call and recorded_bytes:
+                threading.Thread(target=cb_to_call, args=(recorded_bytes,), daemon=True).start()
+
+
+# --- Shared Rendering Helpers ---
+
+def freq_color(hz):
+    if hz < 80.0:
+        return C_RED
+    if hz < 250.0:
+        return C_YELLOW
+    if hz < 2000.0:
+        return C_CYAN
+    if hz < 6000.0:
+        return C_GREEN
+    return C_VIOLET
+
+
+def render_vu_bar(db, hold_db, width, show_hold=True):
+    if width < 8:
+        return ""
+    frac = max(0.0, min(1.0, (db + 60.0) / 60.0))
+    fill_exact = frac * width
+    full_cells = int(fill_exact)
+    rem_idx = int((fill_exact - full_cells) * 8)
+
+    hold_pos = int(max(0, min(width - 1, ((hold_db + 60.0) / 60.0) * width))) if show_hold and hold_db > -59.0 else -1
+    sweet_lo = int(((60.0 - 20.0) / 60.0) * width)
+    sweet_hi = int(((60.0 - 6.0) / 60.0) * width)
+    clip_pos = int(((60.0 - 2.0) / 60.0) * width)
+
+    out = []
+    for i in range(width):
+        if i >= clip_pos:
+            col = C_RED
+        elif i >= sweet_hi:
+            col = C_ORANGE
+        elif i >= sweet_lo:
+            col = C_GREEN
+        else:
+            col = C_YELLOW
+
+        if i == hold_pos:
+            out.append(f"{C_WHITE}┃{RST}")
+        elif i < full_cells:
+            out.append(f"{col}█{RST}")
+        elif i == full_cells and rem_idx > 0:
+            out.append(f"{col}{HBLOCKS[rem_idx]}{RST}")
+        else:
+            if sweet_lo <= i < sweet_hi:
+                out.append(f"{fg(42, 62, 50)}░{RST}")
+            else:
+                out.append(f"{fg(42, 48, 60)}░{RST}")
+    return "".join(out)
+
+
+def render_vu_scale(width):
+    if width < 20:
+        return ""
+    chars = [" "] * width
+    marks = [(-60, "-60"), (-48, "-48"), (-36, "-36"), (-24, "-24"), (-20, "├"), (-12, "-12"), (-6, "┤"), (0, "0dB")]
+    for db, lbl in marks:
+        pos = int(((db + 60.0) / 60.0) * (width - 1))
+        if db == 0:
+            pos = max(0, width - len(lbl))
+        elif db > -60:
+            pos = max(0, min(width - len(lbl), pos - len(lbl) // 2))
+        for k, ch in enumerate(lbl):
+            if 0 <= pos + k < width:
+                chars[pos + k] = ch
+    raw = "".join(chars)
+    raw = raw.replace("├", f"{C_GREEN}├{C_MUTED}").replace("┤", f"{C_GREEN}┤{C_MUTED}")
+    return f"{C_MUTED}{raw}{RST}"
+
+
+def render_top_header(snap, state, cols):
+    """Top tab bar + compact VU meter header (height = 6)."""
+    tabs = [
+        ("1", "Studio"),
+        ("2", "Room Radar"),
+        ("3", "Spectrogram"),
+        ("4", "Recorder & A/B"),
+    ]
+    tab_parts = []
+    for key, name in tabs:
+        if state["view"] == key:
+            tab_parts.append(f"{bg(38, 92, 168)}{C_WHITE}{BOLD} {key}:{name} {RST}")
+        else:
+            tab_parts.append(f"{bg(30, 36, 48)}{C_SUB} {key}:{name} {RST}")
+    tab_bar = " ".join(tab_parts)
+
+    mode_badge = (
+        f"{bg(35, 92, 52)}{C_WHITE}{BOLD} EE {RST}"
+        if state["mode"] == "ee"
+        else f"{bg(48, 56, 72)}{C_TEXT}{BOLD} RAW {RST}"
+    )
+    rec_badge = ""
+    if snap["disk_rec_active"]:
+        rec_badge = f" {bg(175, 32, 38)}{C_WHITE}{BOLD} ● REC {snap['disk_dur']:04.1f}s {RST}"
+    elif snap["plosive_now"]:
+        rec_badge = f" {bg(185, 88, 20)}{C_WHITE}{BOLD} POP! {RST}"
+
+    # Top strip above box
+    right_hdr = f"{mode_badge}{rec_badge} {C_GREEN}●{RST} {C_SUB}Gain {int(round(state['gain']*100))}%{RST}"
+    gap = max(1, cols - vis_len(tab_bar) - vis_len(right_hdr) - 1)
+    nav_row = pad_vis(f" {tab_bar}{' ' * gap}{right_hdr}", cols)
+
+    # Compact VU box (5 rows)
+    inner_top = cols - 2
+    left_w = 17
+    right_w = 24
+    bar_w = max(14, inner_top - left_w - right_w - 2)
+
+    verdict, _, vcol = placement_verdict(snap["recent_peak_db"], snap["clipped_now"])
+    pk_bar = render_vu_bar(snap["peak_db"], snap["peak_hold_db"], bar_w, show_hold=True)
+    rms_bar = render_vu_bar(snap["rms_db"], -75.0, bar_w, show_hold=False)
+    scale_str = render_vu_scale(bar_w)
+
+    lufs_txt = f"~{snap['lufs_est']:.0f} LUFS" if snap["lufs_est"] is not None else "   -- LUFS"
+    pk_left = pad_vis(f" {C_TEXT}Peak{RST} {C_WHITE}{BOLD}{snap['peak_db']:5.1f} dB{RST}", left_w)
+    pk_right = pad_vis(f"  {C_SUB}Max{RST} {C_TEXT}{snap['session_max_db']:5.1f}{RST}  {vcol}{BOLD}{verdict}{RST}", right_w)
+    rms_left = pad_vis(f" {C_SUB}RMS {RST} {C_SUB}{snap['rms_db']:5.1f} dB{RST}", left_w)
+    rms_right = pad_vis(f"  {C_CYAN}{lufs_txt:<10}{RST}  {C_SUB}Clips:{snap['clip_count']}{RST}", right_w)
+
+    vu_box = make_box(
+        f"{C_TITLE}{state['label']}{RST}",
+        f"{C_MUTED}Sweet Spot: -20 to -6 dBFS{RST}",
+        [
+            f"{pk_left} {pk_bar}{pk_right}",
+            f"{rms_left} {rms_bar}{rms_right}",
+            f"{' ' * left_w} {scale_str}",
+        ],
+        cols,
+    )
+    return [nav_row] + vu_box
+
+
+# --- VIEW 1: STUDIO ---
+
+def render_spectrum_panel(snap, width, height):
+    inner_w = max(12, width - 2)
+    plot_h = max(3, height - 4)
+    n_cols = max(8, inner_w - 2)
+
+    spec_db = snap["spec_db"]
+    spec_hold = snap["spec_hold"]
+    centers = snap["spec_centers"]
+    n_bins = len(spec_db)
+
+    col_db = np.interp(np.linspace(0, n_bins - 1, n_cols), np.arange(n_bins), spec_db)
+    col_hold = np.interp(np.linspace(0, n_bins - 1, n_cols), np.arange(n_bins), spec_hold)
+    col_hz = np.interp(np.linspace(0, n_bins - 1, n_cols), np.arange(n_bins), centers)
+
+    db_min, db_max = -78.0, -12.0
+    norm = np.clip((col_db - db_min) / (db_max - db_min), 0.0, 1.0)
+    hold_norm = np.clip((col_hold - db_min) / (db_max - db_min), 0.0, 1.0)
+
+    lines = []
+    for row in range(plot_h - 1, -1, -1):
+        row_chars = [" "]
+        for c in range(n_cols):
+            val = norm[c] * plot_h - row
+            h_row = int(hold_norm[c] * plot_h)
+            col = freq_color(col_hz[c])
+            if val >= 1.0:
+                row_chars.append(f"{col}█{RST}")
+            elif val > 0.0:
+                row_chars.append(f"{col}{BLOCKS[max(1, min(8, int(val * 8)))]}{RST}")
+            elif h_row == row and hold_norm[c] > 0.04:
+                row_chars.append(f"{fg(180, 192, 210)}▁{RST}")
+            else:
+                row_chars.append(" ")
+        lines.append("".join(row_chars))
+
+    axis = [" "] * n_cols
+    ticks = [(20, "20"), (50, "50"), (80, "80"), (160, "160"), (300, "300"),
+             (600, "600"), (1000, "1k"), (2000, "2k"), (4000, "4k"), (8000, "8k"), (16000, "16k")]
+    log_min, log_max = math.log10(20.0), math.log10(16000.0)
+    for hz, lbl in ticks:
+        pos = int(((math.log10(hz) - log_min) / (log_max - log_min)) * (n_cols - 1))
+        if hz == 16000:
+            pos = max(0, n_cols - len(lbl))
+        elif hz > 20:
+            pos = max(0, min(n_cols - len(lbl), pos - len(lbl) // 2))
+        if all(axis[pos + k] == " " for k in range(len(lbl)) if pos + k < n_cols):
+            for k, ch in enumerate(lbl):
+                if pos + k < n_cols:
+                    axis[pos + k] = ch
+    lines.append(f" {C_MUTED}{''.join(axis)}{RST}")
+    lines.append(
+        f" {C_RED}■{C_MUTED} Rumble <80Hz  "
+        f"{C_YELLOW}■{C_MUTED} Warmth  "
+        f"{C_CYAN}■{C_MUTED} Body  "
+        f"{C_GREEN}■{C_MUTED} Clarity 2-6k  "
+        f"{C_VIOLET}■{C_MUTED} Air{RST}"
+    )
+    return make_box(f"{C_TITLE}LIVE SPECTRUM (20Hz–16kHz){RST}", f"{C_MUTED}FFT 4096{RST}", lines, width)
+
+
+def render_history_panel(snap, width, height):
+    inner_w = max(12, width - 2)
+    plot_h = max(3, height - 3)
+    label_w = 5
+    n_cols = max(8, inner_w - label_w - 1)
+
+    peaks = snap["peak_history"]
+    rmss = snap["rms_history"]
+    if len(peaks) < n_cols:
+        pad = [-75.0] * (n_cols - len(peaks))
+        p_arr = pad + peaks
+        r_arr = pad + rmss
+    else:
+        p_arr = peaks[-n_cols:]
+        r_arr = rmss[-n_cols:]
+
+    db_min, db_max = -65.0, 0.0
+    lines = []
+    for row in range(plot_h - 1, -1, -1):
+        row_db = db_min + ((row + 0.5) / plot_h) * (db_max - db_min)
+        if row == plot_h - 1:
+            ylbl = f"{C_MUTED}  0 │{RST}"
+        elif row == plot_h // 2:
+            ylbl = f"{C_MUTED}-32 │{RST}"
+        elif row == 0:
+            ylbl = f"{C_MUTED}-65 │{RST}"
+        else:
+            ylbl = f"{C_MUTED}    │{RST}"
+
+        chars = [ylbl]
+        for c in range(n_cols):
+            p_val = max(0.0, min(1.0, (p_arr[c] - db_min) / (db_max - db_min))) * plot_h - row
+            r_val = max(0.0, min(1.0, (r_arr[c] - db_min) / (db_max - db_min))) * plot_h - row
+            if p_arr[c] >= -2.0:
+                col = C_RED
+            elif p_arr[c] >= -6.0:
+                col = C_ORANGE
+            elif p_arr[c] >= -20.0:
+                col = C_GREEN
+            elif p_arr[c] >= -40.0:
+                col = C_CYAN
+            else:
+                col = fg(78, 92, 115)
+
+            if r_val >= 1.0:
+                chars.append(f"{col}█{RST}")
+            elif p_val >= 1.0:
+                chars.append(f"{col}▓{RST}")
+            elif p_val > 0.0:
+                chars.append(f"{col}{BLOCKS[max(1, min(8, int(p_val * 8)))]}{RST}")
+            elif abs(row_db - (-20.0)) < (db_max - db_min) / (plot_h * 2.0):
+                chars.append(f"{fg(45, 72, 55)}·{RST}")
+            else:
+                chars.append(" ")
+        lines.append("".join(chars))
+
+    secs = (n_cols * CHUNK_MS) / 1000.0
+    lines.append(f"{C_MUTED}    └{'─' * max(1, n_cols - 12)} last {secs:4.1f}s{RST}")
+    return make_box(f"{C_TITLE}LEVEL HISTORY (dBFS){RST}", f"{C_GREEN}·{C_MUTED} -20dB sweet floor{RST}", lines, width)
+
+
+def render_quality_sidebar(snap, width, height):
+    inner_w = max(20, width - 2)
+    lines = []
+    grade = snap["grade"]
+    gcol = snap["grade_color"]
+    score = snap["score"]
+    art = BIG_GRADES.get(grade, BIG_GRADES["--"])
+    score_str = f"Score: {score} / 100" if score is not None else "Speak to rate..."
+
+    for row in art:
+        lines.append(pad_vis(f"{gcol}{BOLD}{row}{RST}", inner_w, align="center"))
+    lines.append(pad_vis(f"{C_TEXT}{BOLD}{score_str}{RST}", inner_w, align="center"))
+    lines.append(f" {C_BORDER}{'─' * max(2, inner_w - 2)}{RST}")
+
+    def metric_row(label, val_str, col):
+        left = f" {C_SUB}{label}{RST}"
+        right = f"{col}{BOLD}{val_str}{RST} {col}●{RST} "
+        gap = max(1, inner_w - vis_len(left) - vis_len(right))
+        return left + (" " * gap) + right
+
+    snr = snap["snr_db"]
+    sc = (C_GREEN if snr >= 28 else (C_YELLOW if snr >= 18 else C_RED)) if snr is not None else C_MUTED
+    lines.append(metric_row("SNR (30+ dB)", f"{snr:5.1f} dB" if snr is not None else "    --", sc))
+
+    fl = snap["floor_db"]
+    fc = C_GREEN if fl <= -58 else (C_YELLOW if fl <= -48 else C_RED)
+    lines.append(metric_row("Room Floor", f"{fl:5.1f} dB", fc))
+
+    rmb = snap["noise_rumble_pct"]
+    rc = C_GREEN if rmb < 20 else (C_YELLOW if rmb < 55 else C_RED)
+    lines.append(metric_row("Rumble <80Hz", f"{rmb:5.0f} %", rc))
+
+    h50 = snap["noise_hum50_pct"]
+    hc = C_GREEN if h50 < 10 else (C_YELLOW if h50 < 30 else C_RED)
+    lines.append(metric_row("50Hz Hum", f"{h50:5.0f} %", hc))
+
+    clr = snap["speech_clarity_pct"]
+    cc = (C_GREEN if clr >= 2.0 else (C_YELLOW if clr >= 0.5 else C_ORANGE)) if snr is not None else C_MUTED
+    lines.append(metric_row("Clarity 2-6k", f"{clr:5.1f} %" if snr is not None else "    --", cc))
+
+    crest = snap["crest_db"]
+    crc = (C_GREEN if 8.0 <= crest <= 18.0 else C_YELLOW) if crest is not None else C_MUTED
+    lines.append(metric_row("Crest Factor", f"{crest:5.1f} dB" if crest is not None else "    --", crc))
+
+    pops = snap["plosive_count"]
+    pc = C_GREEN if pops == 0 else C_ORANGE
+    lines.append(metric_row("Plosive POPs", f"{pops:>5d}", pc))
+
+    lr = snap["lr_diff_db"]
+    lines.append(metric_row("L/R Balance", f"{lr:+5.2f} dB", C_GREEN if abs(lr) < 1.0 else C_YELLOW))
+
+    target_inner_h = max(len(lines), height - 2)
+    rx = build_placement_prescription(snap)
+    if target_inner_h - len(lines) >= 3:
+        while len(lines) < target_inner_h - 3:
+            lines.append("")
+        lines.append(f" {C_BORDER}{'─' * max(2, inner_w - 2)}{RST}")
+        lines.append(f" {rx['headline_col']}{BOLD}◆ {rx['headline']}{RST}")
+        lines.append(f" {C_SUB}{rx['top_action']}{RST}")
+    else:
+        while len(lines) < target_inner_h:
+            lines.append("")
+        lines = lines[:target_inner_h]
+
+    return make_box(f"{C_TITLE}AUDIO QUALITY{RST}", f"{gcol}{BOLD}{grade}{RST}", lines, width)
+
+
+def build_placement_prescription(snap):
+    """Turn live acoustic measurements (level, clarity, proximity, rumble, 50Hz hum, RT60)
+    into concrete physical mic placement recommendations + target radar coordinates."""
+    dist = snap["est_distance_cm"]
+    prox = snap["proximity_ratio"]
+    rmb = snap["noise_rumble_pct"]
+    h50 = snap["noise_hum50_pct"]
+    clr = snap["speech_clarity_pct"]
+    snr = snap["snr_db"]
+    pops = snap["plosive_count"]
+    pop_now = snap["plosive_now"]
+    clap = snap["clap_result"]
+    rt60 = clap["rt60"] if clap else None
+    has_speech = snr is not None
+
+    # 1. Recommended target distance & angle based on room RT60 + plosives
+    if rt60 is not None and rt60 >= 0.50:
+        target_cm = 14
+    elif rt60 is not None and rt60 < 0.28:
+        target_cm = 20
+    else:
+        target_cm = 17
+
+    target_deg = 22 if (pops > 0 or pop_now) else 15
+
+    # 2. Distance advice
+    if not has_speech:
+        dist_col = C_CYAN
+        dist_msg = f"Dist:  Start at ~{target_cm} cm (one hand-span) & speak"
+        radar_hint = f"Target: {target_cm}cm @ {target_deg}°"
+        dist_ok = False
+    elif snap["clipped_now"] or snap["recent_peak_db"] > -6.0 or dist < 11.5:
+        dist_col = C_ORANGE
+        dist_msg = f"Dist:  Move mic BACK ~5-8 cm (aim for {target_cm} cm)"
+        radar_hint = "↓ BACK UP 5-8 cm"
+        dist_ok = False
+    elif prox > 0.84 and dist < 16.0:
+        dist_col = C_YELLOW
+        dist_msg = f"Dist:  Back up ~4 cm to reduce boomy bass ({prox*100:.0f}%)"
+        radar_hint = "↓ BACK UP ~4 cm"
+        dist_ok = False
+    elif dist > 25.0 or (snap["recent_peak_db"] > -40.0 and snap["recent_peak_db"] < -23.0):
+        dist_col = C_YELLOW
+        dist_msg = f"Dist:  Move CLOSER to ~{target_cm} cm (now ~{dist:.0f} cm)"
+        radar_hint = f"↑ MOVE CLOSER (~{target_cm}cm)"
+        dist_ok = False
+    else:
+        dist_col = C_GREEN
+        dist_msg = f"Dist:  Good (~{dist:.0f} cm — sweet spot is {target_cm-3}-{target_cm+3} cm)"
+        radar_hint = "✓ DISTANCE ON TARGET"
+        dist_ok = True
+
+    # 3. Angle / orientation advice
+    if pop_now or pops > 0:
+        ang_col = C_ORANGE
+        ang_msg = f"Angle: Offset {target_deg}-30° to side of mouth + pop shield"
+        ang_ok = False
+    elif has_speech and clr < 0.8:
+        ang_col = C_YELLOW
+        ang_msg = "Angle: Face GOLD DOT directly at mouth (not top)"
+        if dist_ok:
+            radar_hint = "↻ FACE GOLD DOT TO YOU"
+        ang_ok = False
+    elif has_speech:
+        ang_col = C_GREEN
+        ang_msg = f"Angle: Crisp on-axis pickup ({clr:.1f}% clarity)"
+        ang_ok = True
+    else:
+        ang_col = C_SUB
+        ang_msg = f"Angle: Upright, gold dot facing you, {target_deg}° off-axis"
+        ang_ok = False
+
+    # 4. Desk & room placement advice
+    if rt60 is not None and rt60 >= 0.55:
+        room_col = C_ORANGE
+        room_msg = f"Room:  Echoey ({rt60:.2f}s) — face away from bare wall/glass"
+        room_ok = False
+    elif h50 >= 22.0:
+        room_col = C_RED
+        room_msg = f"Desk:  50Hz hum ({h50:.0f}%) — move cable/mic off PC/PSU"
+        room_ok = False
+    elif rmb >= 45.0:
+        room_col = C_YELLOW
+        room_msg = f"Desk:  Pad tripod/boom arm & aim back at PC ({rmb:.0f}%)"
+        room_ok = False
+    else:
+        room_col = C_GREEN
+        if rt60 is not None:
+            room_msg = f"Room:  Clean ({rt60:.2f}s RT60) — back aimed at KB/PC"
+        else:
+            room_msg = "Room:  Low rumble — keep back aimed at KB/PC"
+        room_ok = True
+
+    # Overall top headline + top action for View 1 & Radar
+    if has_speech and dist_ok and ang_ok and room_ok:
+        headline, headline_col = "Ideal Placement!", C_GREEN
+        top_action = f"Lock spot: ~{target_cm}cm, gold dot facing, back→KB/PC"
+    elif not has_speech:
+        headline, headline_col = f"Place @ {target_cm}cm, {target_deg}°", C_CYAN
+        top_action = room_msg if not room_ok else f"Speak into gold dot at ~{target_cm} cm"
+    else:
+        # Pick highest priority fix
+        if not dist_ok:
+            headline, headline_col, top_action = "Adjust Distance", dist_col, dist_msg
+        elif not ang_ok:
+            headline, headline_col, top_action = "Adjust Mic Angle", ang_col, ang_msg
+        else:
+            headline, headline_col, top_action = "Adjust Desk / Room", room_col, room_msg
+
+    return {
+        "target_cm": target_cm,
+        "target_deg": target_deg,
+        "radar_hint": radar_hint,
+        "headline": headline,
+        "headline_col": headline_col,
+        "top_action": top_action,
+        "steps": [
+            ("✓" if dist_ok else "→", dist_col, dist_msg),
+            ("✓" if ang_ok else "→", ang_col, ang_msg),
+            ("✓" if room_ok else "→", room_col, room_msg),
+        ],
+    }
+
+
+def render_view_studio(snap, cols, body_h):
+    right_w = max(28, min(36, cols // 3))
+    left_w = cols - right_w - 1
+    spec_h = max(7, (body_h * 58) // 100)
+    hist_h = max(5, body_h - spec_h)
+    spec_h = body_h - hist_h
+
+    left_col = render_spectrum_panel(snap, left_w, spec_h) + render_history_panel(snap, left_w, hist_h)
+    right_col = render_quality_sidebar(snap, right_w, body_h)
+    return [f"{left_col[i]} {right_col[i]}" for i in range(body_h)]
+
+
+# --- VIEW 2: ROOM RADAR & CLAP RT60 TEST ---
+
+def render_cardioid_radar(snap, width, height):
+    """High-res Braille top-down cardioid polar desk map showing mic lobe, null zone & live voice dot."""
+    inner_w = max(24, width - 2)
+    inner_h = max(10, height - 2)
+    cv = BrailleCanvas(inner_w, inner_h)
+
+    # Mic sits near lower-middle; front (0 deg, gold dot) points UP toward speaker!
+    # Back (180 deg, null zone) points DOWN toward keyboard / PC monitor!
+    cx = cv.pw * 0.50
+    cy = cv.ph * 0.62
+    # Scale radius to fit cleanly (aspect ratio of Braille dots is nearly 1:1!)
+    max_r = min(cv.pw * 0.42, cv.ph * 0.52)
+
+    # Concentric distance rings: 10cm, 20cm (sweet spot), 35cm
+    for frac, col in ((0.32, fg(50, 62, 78)), (0.60, fg(48, 128, 70)), (0.92, fg(50, 62, 78))):
+        r = max_r * frac
+        for deg in range(0, 360, 4):
+            rad = math.radians(deg)
+            cv.set_px(cx + r * math.sin(rad), cy - r * math.cos(rad), col)
+
+    # Crosshair axes
+    for s in range(-int(max_r * 0.95), int(max_r * 0.95), 3):
+        cv.set_px(cx + s, cy, fg(45, 55, 70))
+        cv.set_px(cx, cy + s * 0.65, fg(45, 55, 70))
+
+    # Draw mathematical Cardioid polar curve: r(theta) = 0.5 * (1 + cos(theta))
+    # theta=0 is UP (front gold dot), theta=pi is DOWN (null zone)
+    for deg in range(0, 360, 2):
+        rad = math.radians(deg)
+        gain = 0.5 * (1.0 + math.cos(rad))
+        r = max_r * 0.95 * gain
+        px = cx + r * math.sin(rad)
+        py = cy - r * math.cos(rad)
+        abs_deg = abs(((deg + 180) % 360) - 180)
+        if abs_deg <= 45:
+            col = C_GREEN
+        elif abs_deg <= 105:
+            col = C_YELLOW
+        else:
+            col = C_RED
+        cv.set_px(px, py, col)
+
+    # Highlight 180° Null Zone arc behind mic (where keyboard & PC belong)
+    null_r = max_r * 0.42
+    for deg in range(140, 221, 3):
+        rad = math.radians(deg)
+        cv.set_px(cx + null_r * math.sin(rad), cy - null_r * math.cos(rad), fg(210, 72, 78))
+
+    # Labels on the radar + recommended target zone crosshair
+    rx = build_placement_prescription(snap)
+    mid_cx = int(cx // 2)
+    mid_cy = int(cy // 4)
+    cv.put_text(max(1, mid_cx - 8), 0, "▲ FRONT (GOLD DOT)", C_GREEN + BOLD)
+    cv.put_text(max(1, mid_cx - 4), mid_cy, "[● MIC]", C_YELLOW + BOLD)
+
+    # Plot recommended ◎ IDEAL spot on the radar
+    t_frac = max(0.22, min(0.85, rx["target_cm"] / 34.0))
+    t_rad = math.radians(-rx["target_deg"])  # slightly left-front so monitor stays clear
+    tx_px = cx + (max_r * t_frac) * math.sin(t_rad)
+    ty_px = cy - (max_r * t_frac) * math.cos(t_rad)
+    for d in (-3, -2, 2, 3):
+        cv.set_px(tx_px + d, ty_px, C_GREEN)
+        cv.set_px(tx_px, ty_px + d, C_GREEN)
+    t_cx = max(1, min(inner_w - 14, int(tx_px // 2) - 5))
+    t_cy = max(1, min(inner_h - 3, int(ty_px // 4)))
+    cv.put_text(t_cx, t_cy, f"◎ {rx['target_cm']}cm", C_GREEN + BOLD)
+
+    bot_y = min(inner_h - 2, max(mid_cy + 2, int((cy + max_r * 0.48) // 4)))
+    cv.put_text(max(1, mid_cx - 11), bot_y, "▼ NULL ZONE (KB / PC)", C_RED)
+
+    # Live voice position dot!
+    speaking = snap["recent_peak_db"] > -36.0
+    if speaking:
+        dist_cm = snap["est_distance_cm"]
+        ang_deg = snap["est_angle_deg"]
+        r_frac = max(0.18, min(0.95, (dist_cm / 34.0)))
+        r_pos = max_r * r_frac
+        rad = math.radians(ang_deg)
+        vx = cx + r_pos * math.sin(rad)
+        vy = cy - r_pos * math.cos(rad)
+
+        cv.line(cx, cy, vx, vy, fg(88, 178, 255))
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                cv.set_px(vx + dx, vy + dy, C_WHITE)
+        lx = max(1, min(inner_w - 13, int(vx // 2) + 1))
+        ly = max(1, min(inner_h - 2, int(vy // 4)))
+        vcol = C_GREEN if 12 <= dist_cm <= 24 else (C_ORANGE if dist_cm < 12 else C_YELLOW)
+        cv.put_text(lx, ly, f"◉ ~{dist_cm:.0f}cm", vcol + BOLD)
+
+    # Bottom radar guidance bar
+    hint_x = max(1, (inner_w - len(rx["radar_hint"])) // 2)
+    cv.put_text(hint_x, inner_h - 1, rx["radar_hint"], rx["headline_col"] + BOLD)
+
+    lines = cv.render()
+    return make_box(
+        f"{C_TITLE}CARDIOID DESK RADAR (TOP-DOWN){RST}",
+        f"{C_GREEN}♡{C_SUB} Pickup Lobe{RST}",
+        lines,
+        width,
+    )
+
+
+def render_room_acoustics_panel(snap, width, height):
+    """Right-hand Room Echo (Clap RT60) + Proximity/Rumble Diagnostic Panel."""
+    inner_w = max(24, width - 2)
+    inner_h = max(10, height - 2)
+    lines = []
+
+    # Section 1: Clap RT60 Test
+    clap_st = snap["clap_state"]
+    res = snap["clap_result"]
+    if clap_st == "ARMED":
+        lines.append(f" {bg(175, 110, 20)}{C_WHITE}{BOLD} CLAP ONCE NEAR MIC NOW! {RST}")
+        lines.append(f" {C_YELLOW}Waiting for sharp hand clap...{RST}")
+    elif clap_st == "CAPTURING":
+        lines.append(f" {bg(38, 110, 185)}{C_WHITE}{BOLD} MEASURING ROOM ECHO TAIL... {RST}")
+        lines.append("")
+    elif res:
+        lines.append(
+            f" {C_SUB}Room Reverb (RT60):{RST}  {res['color']}{BOLD}{res['rt60']:.2f}s{RST}  "
+            f"{res['color']}({res['rating']}){RST}"
+        )
+        lines.append(f" {C_SUB}{res['advice']}{RST}")
+    else:
+        lines.append(f" {C_TEXT}{BOLD}Room Echo Test (RT60){RST}")
+        lines.append(f" {C_SUB}Press {C_CYAN}[C]{C_SUB} then clap once to measure room echo{RST}")
+
+    # Plot Clap Decay Curve if available (compact so prescription always fits!)
+    curve_h = max(3, min(5, inner_h - 14))
+    if res and res.get("curve"):
+        cv = BrailleCanvas(max(10, inner_w - 2), curve_h)
+        curve = res["curve"]
+        n_pts = len(curve)
+        prev_x, prev_y = None, None
+        for i, db in enumerate(curve):
+            px = (i / max(1, n_pts - 1)) * (cv.pw - 1)
+            norm = max(0.0, min(1.0, (db + 45.0) / 45.0))
+            py = (1.0 - norm) * (cv.ph - 1)
+            if prev_x is not None:
+                cv.line(prev_x, prev_y, px, py, res["color"])
+            prev_x, prev_y = px, py
+        cv.put_text(0, 0, "0dB", C_MUTED)
+        cv.put_text(0, curve_h - 1, "-45dB", C_MUTED)
+        cv.put_text(max(6, inner_w - 16), curve_h - 1, f"Clap @{res['timestamp']}", C_MUTED)
+        lines.extend(" " + r for r in cv.render())
+    elif inner_h >= 19:
+        lines.append(f" {C_MUTED}(Clap curve appears here after pressing [C]){RST}")
+        for _ in range(max(0, curve_h - 1)):
+            lines.append("")
+
+    # Section 2: Dedicated Live Mic Placement Suggestion Prescription!
+    rx = build_placement_prescription(snap)
+    lines.append(f" {C_BORDER}{'─' * max(2, inner_w - 2)}{RST}")
+    lines.append(f" {C_TITLE}WHERE TO PLACE YOUR MIC{RST}  {rx['headline_col']}{BOLD}({rx['headline']}){RST}")
+    for icon, col, msg in rx["steps"]:
+        lines.append(f" {col}{BOLD}{icon}{RST} {C_TEXT}{msg}{RST}")
+
+    lines.append(f" {C_BORDER}{'─' * max(2, inner_w - 2)}{RST}")
+    lines.append(f" {C_TITLE}LIVE PLACEMENT SENSORS{RST}")
+
+    def diag_bar(label, frac, val_txt, col):
+        bw = max(8, inner_w - 28)
+        filled = int(max(0.0, min(1.0, frac)) * bw)
+        bar = f"{col}{'█' * filled}{fg(45, 52, 66)}{'░' * (bw - filled)}{RST}"
+        return f" {C_SUB}{label:<14}{RST} {bar} {col}{BOLD}{val_txt:>8}{RST}"
+
+    dist = snap["est_distance_cm"]
+    dcol = C_GREEN if 12 <= dist <= 24 else (C_ORANGE if dist < 12 else C_YELLOW)
+    lines.append(diag_bar("Est. Distance", min(1.0, dist / 40.0), f"~{dist:.0f} cm", dcol))
+
+    prox = snap["proximity_ratio"]
+    pcol = C_GREEN if prox < 0.72 else (C_YELLOW if prox < 0.85 else C_ORANGE)
+    lines.append(diag_bar("Bass Proximity", prox, f"{prox*100:.0f}%", pcol))
+
+    rmb = snap["noise_rumble_pct"] / 100.0
+    rcol = C_GREEN if rmb < 0.20 else (C_YELLOW if rmb < 0.55 else C_RED)
+    lines.append(diag_bar("Desk/PC Rumble", rmb, f"{rmb*100:.0f}%", rcol))
+
+    clr = min(1.0, snap["speech_clarity_pct"] / 8.0)
+    ccol = C_GREEN if snap["speech_clarity_pct"] >= 2.0 else (C_YELLOW if snap["speech_clarity_pct"] >= 0.5 else C_ORANGE)
+    lines.append(diag_bar("On-Axis Crisp", clr, f"{snap['speech_clarity_pct']:.1f}%", ccol))
+
+    while len(lines) < inner_h:
+        lines.append("")
+    lines = lines[:inner_h]
+
+    return make_box(
+        f"{C_TITLE}ROOM ACOUSTICS & PLACEMENT{RST}",
+        f"{C_CYAN}[C]{C_SUB} Clap Test{RST}",
+        lines,
+        width,
+    )
+
+
+def render_view_radar(snap, cols, body_h):
+    left_w = max(34, (cols * 48) // 100)
+    right_w = cols - left_w - 1
+    left_box = render_cardioid_radar(snap, left_w, body_h)
+    right_box = render_room_acoustics_panel(snap, right_w, body_h)
+    return [f"{left_box[i]} {right_box[i]}" for i in range(body_h)]
+
+
+# --- VIEW 3: TRUECOLOR WATERFALL SPECTROGRAM + BRAILLE OSCILLOSCOPE ---
+
+def render_waterfall_panel(snap, width, height):
+    """Half-block TrueColor scrolling spectrogram (2 vertical time-slices per terminal row!)."""
+    inner_w = max(20, width - 2)
+    plot_h = max(3, height - 3)  # 1 row for freq axis
+    n_cols = max(12, inner_w - 2)
+
+    wf = snap["waterfall"]
+    n_time_px = plot_h * 2
+    n_bins = len(snap["spec_db"])
+    db_min, db_max = -76.0, -14.0
+
+    # Prepare 2*plot_h time rows (newest at top!)
+    grid = []
+    for t in range(n_time_px):
+        if t < len(wf):
+            row_db = wf[-(t + 1)]
+            resampled = np.interp(np.linspace(0, n_bins - 1, n_cols), np.arange(n_bins), row_db)
+            norm = np.clip((resampled - db_min) / (db_max - db_min), 0.0, 1.0)
+        else:
+            norm = np.zeros(n_cols, dtype=np.float64)
+        grid.append(norm)
+
+    lines = []
+    for r in range(plot_h):
+        top_row = grid[r * 2]
+        bot_row = grid[r * 2 + 1]
+        parts = [" "]
+        for c in range(n_cols):
+            tr, tg, tb = heat_rgb(top_row[c])
+            br, bgc, bb = heat_rgb(bot_row[c])
+            parts.append(f"\x1b[38;2;{tr};{tg};{tb};48;2;{br};{bgc};{bb}m▀")
+        parts.append(RST)
+        lines.append("".join(parts))
+
+    # Frequency axis
+    axis = [" "] * n_cols
+    ticks = [(20, "20"), (50, "50Hz"), (80, "80"), (160, "160"), (300, "300"),
+             (600, "600"), (1000, "1k"), (2000, "2k"), (4000, "4k"), (8000, "8k"), (16000, "16k")]
+    log_min, log_max = math.log10(20.0), math.log10(16000.0)
+    for hz, lbl in ticks:
+        pos = int(((math.log10(hz) - log_min) / (log_max - log_min)) * (n_cols - 1))
+        if hz == 16000:
+            pos = max(0, n_cols - len(lbl))
+        elif hz > 20:
+            pos = max(0, min(n_cols - len(lbl), pos - len(lbl) // 2))
+        if all(axis[pos + k] == " " for k in range(len(lbl)) if pos + k < n_cols):
+            for k, ch in enumerate(lbl):
+                if pos + k < n_cols:
+                    axis[pos + k] = ch
+    lines.append(f" {C_MUTED}{''.join(axis)}{RST}")
+
+    return make_box(
+        f"{C_TITLE}WATERFALL SPECTROGRAM (20Hz–16kHz){RST}",
+        f"{C_SUB}Watch 50Hz hum, fans & voice harmonics{RST}",
+        lines,
+        width,
+    )
+
+
+def render_oscilloscope_panel(snap, width, height):
+    """High-resolution 2x4 Braille real-time waveform oscilloscope."""
+    inner_w = max(20, width - 2)
+    inner_h = max(3, height - 2)
+    cv = BrailleCanvas(inner_w, inner_h)
+
+    wave_arr = snap["latest_wave"]
+    mid_y = (cv.ph - 1) / 2.0
+
+    # Subtle zero-line
+    for x in range(0, cv.pw, 4):
+        cv.set_px(x, mid_y, fg(48, 58, 74))
+
+    # Auto-gain scale slightly so normal voice fills nicely without hiding quiet floor
+    gain = 2.8
+    prev_x, prev_y = None, None
+    n = len(wave_arr)
+    for px in range(cv.pw):
+        idx = int((px / max(1, cv.pw - 1)) * (n - 1))
+        val = max(-1.0, min(1.0, wave_arr[idx] * gain))
+        py = mid_y - val * (mid_y * 0.92)
+        amp = abs(val)
+        col = C_RED if amp > 0.92 else (C_GREEN if amp > 0.25 else C_CYAN)
+        if prev_x is not None:
+            cv.line(prev_x, prev_y, px, py, col)
+        else:
+            cv.set_px(px, py, col)
+        prev_x, prev_y = px, py
+
+    return make_box(
+        f"{C_TITLE}BRAILLE OSCILLOSCOPE (LIVE WAVEFORM){RST}",
+        f"{C_MUTED}40ms window • 2x4 sub-pixel{RST}",
+        cv.render(),
+        width,
+    )
+
+
+def render_view_spectrogram(snap, cols, body_h):
+    wf_h = max(6, (body_h * 64) // 100)
+    osc_h = max(5, body_h - wf_h)
+    wf_h = body_h - osc_h
+    return render_waterfall_panel(snap, cols, wf_h) + render_oscilloscope_panel(snap, cols, osc_h)
+
+
+# --- VIEW 4: STUDIO RECORDER & TAKE A/B COMPARATOR ---
+
+def render_view_recorder(snap, state, cols, body_h):
+    left_w = max(34, (cols * 48) // 100)
+    right_w = cols - left_w - 1
+
+    # Left: Full-Length WAV Recorder + Live Waveform + Recent Files
+    lin_w = max(20, left_w - 2)
+    lin_h = max(10, body_h - 2)
+    llines = []
+
+    if snap["disk_rec_active"]:
+        kb = snap["disk_bytes"] / 1024.0
+        llines.append(f" {bg(175, 32, 38)}{C_WHITE}{BOLD} ● RECORDING TO DISK {RST}  {C_TEXT}{BOLD}{snap['disk_dur']:5.1f}s{RST}  {C_SUB}({kb:.0f} KB){RST}")
+        llines.append(f" {C_SUB}File: {os.path.basename(snap['disk_path'] or '')}{RST}")
+        llines.append(f" {C_YELLOW}Press [Space] to stop & save{RST}")
+    else:
+        llines.append(f" {C_GREEN}{BOLD}● READY TO RECORD{RST}  {C_SUB}→ ~/Recordings/{RST}")
+        llines.append(f" {C_SUB}Press {C_CYAN}[Space]{C_SUB} to start/stop full WAV recording{RST}")
+        llines.append(f" {C_SUB}Press {C_CYAN}[L]{C_SUB} to play your latest saved recording{RST}")
+
+    # Compact live oscilloscope inside recorder
+    osc_h = max(3, min(6, lin_h - 10))
+    cv = BrailleCanvas(max(10, lin_w - 2), osc_h)
+    w_arr = snap["latest_wave"]
+    mid_y = (cv.ph - 1) / 2.0
+    col_w = C_RED if snap["disk_rec_active"] else C_CYAN
+    for px in range(cv.pw):
+        idx = int((px / max(1, cv.pw - 1)) * (len(w_arr) - 1))
+        val = max(-1.0, min(1.0, w_arr[idx] * 2.8))
+        cv.set_px(px, mid_y - val * (mid_y * 0.9), col_w)
+    llines.extend(" " + r for r in cv.render())
+
+    llines.append(f" {C_BORDER}{'─' * max(2, lin_w - 2)}{RST}")
+    llines.append(f" {C_TITLE}RECENT RECORDINGS{RST}")
+    recs = state.get("recent_files", [])
+    if recs:
+        for fname, dur_s, kb, grade in recs[: max(1, lin_h - len(llines))]:
+            llines.append(f" {C_CYAN}♪{RST} {C_TEXT}{fname:<26}{RST} {C_SUB}{dur_s:4.1f}s {kb:5.0f}KB{RST} {C_GREEN}{grade}{RST}")
+    else:
+        llines.append(f" {C_MUTED}No recordings this session yet — press [Space]!{RST}")
+
+    while len(llines) < lin_h:
+        llines.append("")
+    llines = llines[:lin_h]
+    left_box = make_box(f"{C_TITLE}STUDIO WAV RECORDER{RST}", f"{C_CYAN}[Space]{C_SUB} Rec/Stop{RST}", llines, left_w)
+
+    # Right: Take A vs Take B Placement Comparator
+    rin_w = max(24, right_w - 2)
+    rin_h = max(10, body_h - 2)
+    rlines = []
+
+    if snap["take_active"]:
+        secs = max(0.0, 5.0 * (1.0 - snap["take_progress"]))
+        rlines.append(f" {bg(38, 92, 168)}{C_WHITE}{BOLD} ● RECORDING {snap['take_label']} ({secs:.1f}s)... {RST}")
+    else:
+        rlines.append(f" {C_SUB}Compare two mic positions or Raw vs EasyEffects:{RST}")
+    rlines.append(f" {C_CYAN}[A]{C_SUB} Rec 5s Take A   {C_CYAN}[B]{C_SUB} Rec 5s Take B   {C_CYAN}[P]/[O]{C_SUB} Play A / B{RST}")
+    rlines.append(f" {C_BORDER}{'─' * max(2, rin_w - 2)}{RST}")
+
+    ta = state.get("take_a")
+    tb = state.get("take_b")
+
+    col1 = 14
+    col2 = max(9, (rin_w - col1 - 4) // 2)
+    col3 = max(9, rin_w - col1 - col2 - 4)
+
+    def cmp_row(name, va, vb, ca=C_TEXT, cb=C_TEXT):
+        return (
+            f" {C_SUB}{name:<{col1}}{RST} "
+            f"{pad_vis(f'{ca}{va}{RST}', col2, 'right')}  "
+            f"{pad_vis(f'{cb}{vb}{RST}', col3, 'right')}"
+        )
+
+    rlines.append(cmp_row("METRIC", "TAKE A", "TAKE B", C_CYAN + BOLD, C_VIOLET + BOLD))
+    rlines.append(f" {C_BORDER}{'─' * max(2, rin_w - 2)}{RST}")
+
+    def fmt(t, key, spec, suffix=""):
+        if not t:
+            return "--"
+        return f"{t[key]:{spec}}{suffix}"
+
+    rlines.append(cmp_row(
+        "Grade / Score",
+        f"{ta['grade']} ({ta['score']})" if ta else "--",
+        f"{tb['grade']} ({tb['score']})" if tb else "--",
+        (ta["grade_color"] + BOLD) if ta else C_MUTED,
+        (tb["grade_color"] + BOLD) if tb else C_MUTED,
+    ))
+    rlines.append(cmp_row("SNR", fmt(ta, "snr_db", ".1f", " dB"), fmt(tb, "snr_db", ".1f", " dB")))
+    rlines.append(cmp_row("Room Floor", fmt(ta, "floor_db", ".1f", " dB"), fmt(tb, "floor_db", ".1f", " dB")))
+    rlines.append(cmp_row("Loudness", fmt(ta, "lufs", ".1f", " LUFS"), fmt(tb, "lufs", ".1f", " LUFS")))
+    rlines.append(cmp_row("Peak", fmt(ta, "peak_db", ".1f", " dB"), fmt(tb, "peak_db", ".1f", " dB")))
+    rlines.append(cmp_row("Rumble <80Hz", fmt(ta, "rumble_pct", ".0f", "%"), fmt(tb, "rumble_pct", ".0f", "%")))
+    rlines.append(cmp_row("50Hz Hum", fmt(ta, "hum50_pct", ".0f", "%"), fmt(tb, "hum50_pct", ".0f", "%")))
+    rlines.append(cmp_row("Clarity 2-6k", fmt(ta, "clarity_pct", ".1f", "%"), fmt(tb, "clarity_pct", ".1f", "%")))
+    rlines.append(cmp_row("Clips", fmt(ta, "clips", "d"), fmt(tb, "clips", "d")))
+
+    rlines.append(f" {C_BORDER}{'─' * max(2, rin_w - 2)}{RST}")
+    if ta and tb:
+        if ta["score"] > tb["score"]:
+            diff = ta["score"] - tb["score"]
+            rlines.append(f" {C_GREEN}{BOLD}★ WINNER: TAKE A (+{diff} pts){RST}  {C_SUB}(SNR {ta['snr_db']:.1f} vs {tb['snr_db']:.1f} dB){RST}")
+        elif tb["score"] > ta["score"]:
+            diff = tb["score"] - ta["score"]
+            rlines.append(f" {C_GREEN}{BOLD}★ WINNER: TAKE B (+{diff} pts){RST}  {C_SUB}(SNR {tb['snr_db']:.1f} vs {ta['snr_db']:.1f} dB){RST}")
+        else:
+            rlines.append(f" {C_YELLOW}{BOLD}★ TIE ({ta['score']} pts){RST}  {C_SUB}Press [P] / [O] to compare by ear!{RST}")
+    elif ta or tb:
+        missing = "B" if ta else "A"
+        rlines.append(f" {C_YELLOW}Now move mic (or toggle [T]) & press [{missing}] to compare!{RST}")
+    else:
+        rlines.append(f" {C_MUTED}Press [A] to record a 5s baseline take.{RST}")
+
+    while len(rlines) < rin_h:
+        rlines.append("")
+    rlines = rlines[:rin_h]
+    right_box = make_box(f"{C_TITLE}A / B PLACEMENT COMPARATOR{RST}", f"{C_CYAN}[A]/[B]{C_SUB} 5s Takes{RST}", rlines, right_w)
+
+    return [f"{left_box[i]} {right_box[i]}" for i in range(body_h)]
+
+
+def render_frame(snap, state, cols, rows):
+    cols = max(78, cols)
+    rows = max(22, rows)
+
+    header = render_top_header(snap, state, cols)
+    body_h = max(12, rows - len(header) - 1)
+
+    v = state["view"]
+    if v == "2":
+        body = render_view_radar(snap, cols, body_h)
+        view_keys = f"{C_CYAN}[C]{C_SUB} Clap RT60  "
+    elif v == "3":
+        body = render_view_spectrogram(snap, cols, body_h)
+        view_keys = ""
+    elif v == "4":
+        body = render_view_recorder(snap, state, cols, body_h)
+        view_keys = f"{C_CYAN}[Space]{C_SUB} Rec {C_CYAN}[A/B]{C_SUB} Takes {C_CYAN}[P/O/L]{C_SUB} Play  "
+    else:
+        body = render_view_studio(snap, cols, body_h)
+        view_keys = f"{C_CYAN}[Space]{C_SUB} 4s Test  {C_CYAN}[C]{C_SUB} Clap  "
+
+    keys = (
+        f" {C_CYAN}[1-4]{C_SUB} Views  "
+        f"{view_keys}"
+        f"{C_CYAN}[+/-]{C_SUB} Gain  "
+        f"{C_CYAN}[T]{C_SUB} Raw/EE  "
+        f"{C_CYAN}[E]{C_SUB} EE  "
+        f"{C_CYAN}[R]{C_SUB} Reset  "
+        f"{C_CYAN}[Q]{C_SUB} Quit{RST}"
+    )
+
+    status_msg = state.get("status_msg", "")
+    if snap["take_active"]:
+        status_msg = f"{C_RED}{BOLD}● {snap['take_label']} {int(snap['take_progress']*100)}%{RST}"
+    elif state.get("playing"):
+        status_msg = f"{C_CYAN}{BOLD}▶ PLAYING {state['playing']}...{RST}"
+
+    if status_msg:
+        gap = max(1, cols - vis_len(keys) - vis_len(status_msg) - 1)
+        footer = keys + (" " * gap) + status_msg
+    else:
+        footer = keys
+
+    all_rows = (header + body + [pad_vis(footer, cols)])[:rows]
+    return "\x1b[H" + "\r\n".join(r + "\x1b[K" for r in all_rows)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="mic-tui v2 — Full-Screen Audio Quality & Room Placement Analyzer")
+    parser.add_argument("--view", choices=("1", "2", "3", "4"), default="1", help="Initial view (1-4)")
+    parser.add_argument("--easyeffects", action="store_true", help="Start monitoring EasyEffects Source if active")
+    args = parser.parse_args()
+
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        print("mic-tui requires an interactive terminal (TTY).", file=sys.stderr)
+        sys.exit(1)
+
+    rode, ee = find_sources()
+    start_ee = args.easyeffects and ee["found"]
+    init_src = ee if start_ee else rode
+    vol, muted = get_source_volume(rode["id"])
+
+    temp_files = []
+    state = {
+        "view": args.view,
+        "mode": "ee" if start_ee else "raw",
+        "label": init_src["label"],
+        "rode": rode,
+        "ee": ee,
+        "ee_found": ee["found"],
+        "gain": vol,
+        "muted": muted,
+        "playing": "",
+        "status_msg": "",
+        "status_until": 0.0,
+        "take_a": None,
+        "take_b": None,
+        "recent_files": [],
+        "last_saved_path": None,
+    }
+
+    mon = AudioAnalyzer(init_src["target"], n_spec_bins=64)
+    mon.start()
+
+    def set_flash(msg, secs=2.5):
+        state["status_msg"] = msg
+        state["status_until"] = time.monotonic() + secs
+
+    def play_wav_bg(path, label):
+        if not path or not os.path.exists(path):
+            set_flash(f"{C_ORANGE}No {label} recorded yet{RST}", 2.0)
+            return
+        if state["playing"]:
+            return
+        def _bg():
+            state["playing"] = label
+            try:
+                subprocess.run(["pw-play", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            finally:
+                state["playing"] = ""
+                set_flash(f"{C_GREEN}Finished playing {label}{RST}", 1.8)
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def save_temp_wav(pcm_bytes, prefix):
+        fd, path = tempfile.mkstemp(prefix=prefix, suffix=".wav")
+        os.close(fd)
+        with wave.open(path, "wb") as wf:
+            wf.setnchannels(CHANNELS)
+            wf.setsampwidth(2)
+            wf.setframerate(SAMPLE_RATE)
+            wf.writeframes(pcm_bytes)
+        temp_files.append(path)
+        return path
+
+    def on_quick_test_done(pcm_bytes):
+        p = save_temp_wav(pcm_bytes, "mic_quick_")
+        play_wav_bg(p, "4s test")
+
+    def make_take_cb(slot):
+        def _cb(pcm_bytes):
+            tag = f"Take {slot.upper()} ({state['mode'].upper()})"
+            info = analyze_pcm_take(pcm_bytes, tag)
+            info["wav_path"] = save_temp_wav(pcm_bytes, f"mic_take_{slot}_")
+            state[f"take_{slot}"] = info
+            set_flash(f"{C_GREEN}Take {slot.upper()} ready: {info['grade']} ({info['score']}/100){RST}", 3.0)
+        return _cb
+
+    def launch_easyeffects():
+        set_flash(f"{C_CYAN}Launching EasyEffects + {EE_PRESET_NAME}...{RST}", 3.5)
+        def _bg():
+            try:
+                subprocess.Popen(["easyeffects"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                time.sleep(1.6)
+                subprocess.run(["easyeffects", "-l", EE_PRESET_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            except Exception:
+                pass
+        threading.Thread(target=_bg, daemon=True).start()
+
+    fd = sys.stdin.fileno()
+    old_term = termios.tcgetattr(fd)
+    stop_flag = [False]
+
+    def _sig_handler(_signum, _frame):
+        stop_flag[0] = True
+
+    signal.signal(signal.SIGINT, _sig_handler)
+    signal.signal(signal.SIGTERM, _sig_handler)
+
+    try:
+        tty.setcbreak(fd)
+        os.write(sys.stdout.fileno(), b"\x1b[?1049h\x1b[?25l\x1b[2J")
+
+        last_env_sync = 0.0
+        while not stop_flag[0]:
+            now = time.monotonic()
+            if now - last_env_sync > 1.5:
+                last_env_sync = now
+                r_new, e_new = find_sources()
+                state["rode"] = r_new
+                state["ee"] = e_new
+                state["ee_found"] = e_new["found"]
+                v, m = get_source_volume(r_new["id"])
+                state["gain"] = v
+                state["muted"] = m
+                if state["mode"] == "ee" and not e_new["found"]:
+                    state["mode"] = "raw"
+                    state["label"] = r_new["label"]
+                    mon.switch_target(r_new["target"])
+
+            if state["status_msg"] and now > state["status_until"]:
+                state["status_msg"] = ""
+
+            rlist, _, _ = select.select([fd], [], [], 0.04)
+            if rlist:
+                ch = os.read(fd, 8)
+                if ch in (b"q", b"Q", b"\x03", b"\x1b"):
+                    break
+                elif ch in (b"1", b"2", b"3", b"4"):
+                    state["view"] = ch.decode()
+                elif ch in (b"r", b"R"):
+                    mon.reset_stats()
+                    set_flash(f"{C_YELLOW}Stats reset{RST}", 1.5)
+                elif ch in (b"c", b"C"):
+                    state["view"] = "2"
+                    mon.arm_clap_test()
+                    set_flash(f"{C_YELLOW}Armed! Clap once near mic...{RST}", 4.0)
+                elif ch == b" ":
+                    if state["view"] == "4":
+                        if mon.disk_rec_active:
+                            path, dur, nbytes = mon.stop_disk_recording()
+                            if path:
+                                state["last_saved_path"] = path
+                                grade = mon.get_snapshot()["grade"]
+                                state["recent_files"].insert(0, (os.path.basename(path), dur, nbytes / 1024.0, grade))
+                                set_flash(f"{C_GREEN}Saved {os.path.basename(path)} ({dur:.1f}s){RST}", 3.0)
+                        else:
+                            prefix = "rode_ee" if state["mode"] == "ee" else "rode_raw"
+                            p = mon.start_disk_recording(prefix=prefix)
+                            if p:
+                                set_flash(f"{C_RED}Recording → {os.path.basename(p)}{RST}", 2.0)
+                    else:
+                        if not state["playing"]:
+                            mon.start_take(4.0, "4s Test", on_quick_test_done)
+                elif ch in (b"a", b"A"):
+                    state["view"] = "4"
+                    mon.start_take(5.0, "TAKE A", make_take_cb("a"))
+                elif ch in (b"b", b"B"):
+                    state["view"] = "4"
+                    mon.start_take(5.0, "TAKE B", make_take_cb("b"))
+                elif ch in (b"p", b"P"):
+                    ta = state.get("take_a")
+                    play_wav_bg(ta["wav_path"] if ta else None, "Take A")
+                elif ch in (b"o", b"O"):
+                    tb = state.get("take_b")
+                    play_wav_bg(tb["wav_path"] if tb else None, "Take B")
+                elif ch in (b"l", b"L"):
+                    play_wav_bg(state.get("last_saved_path"), "Last Recording")
+                elif ch in (b"+", b"=", b"\x1b[A"):
+                    new_v = min(1.00, round(state["gain"] + 0.05, 2))
+                    state["gain"] = new_v
+                    set_source_volume(state["rode"]["id"], new_v)
+                    set_flash(f"{C_CYAN}Gain → {int(round(new_v*100))}%{RST}", 1.5)
+                elif ch in (b"-", b"_", b"\x1b[B"):
+                    new_v = max(0.10, round(state["gain"] - 0.05, 2))
+                    state["gain"] = new_v
+                    set_source_volume(state["rode"]["id"], new_v)
+                    set_flash(f"{C_CYAN}Gain → {int(round(new_v*100))}%{RST}", 1.5)
+                elif ch in (b"t", b"T"):
+                    if state["mode"] == "raw":
+                        if state["ee_found"]:
+                            state["mode"] = "ee"
+                            state["label"] = state["ee"]["label"]
+                            mon.switch_target(state["ee"]["target"])
+                            set_flash(f"{C_GREEN}Switched to EasyEffects Mic{RST}", 2.0)
+                        else:
+                            set_flash(f"{C_ORANGE}EasyEffects not running — press [E] to launch{RST}", 2.5)
+                    else:
+                        state["mode"] = "raw"
+                        state["label"] = state["rode"]["label"]
+                        mon.switch_target(state["rode"]["target"])
+                        set_flash(f"{C_CYAN}Switched to RØDE Raw{RST}", 2.0)
+                elif ch in (b"e", b"E"):
+                    launch_easyeffects()
+
+            term_size = shutil.get_terminal_size((100, 30))
+            snap = mon.get_snapshot()
+            frame = render_frame(snap, state, term_size.columns, term_size.lines)
+            os.write(sys.stdout.fileno(), frame.encode("utf-8", errors="replace"))
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_term)
+        os.write(sys.stdout.fileno(), b"\x1b[?25h\x1b[?1049l")
+        mon.stop()
+        for tf in temp_files:
+            try:
+                if os.path.exists(tf):
+                    os.remove(tf)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,1106 @@
+#!/usr/bin/python3
+"""
+RØDE NT-USB Live Mic Placement & Audio Quality Tester
+- Default: Compact GTK3 desktop widget (VU meter, sweet-spot coach, live SNR/FFT quality panel,
+           4-band voice spectrum, Raw vs EasyEffects A/B toggle, gain slider, 4s record/playback)
+- --cli:   Live ANSI terminal meter + quality metrics
+"""
+
+import argparse
+import collections
+import math
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import wave
+
+import numpy as np
+
+RODE_NODE_NAME = "alsa_input.usb-RODE_Microphones_RODE_NT-USB-00.analog-stereo"
+EE_NODE_NAME = "easyeffects_source"
+EE_PRESET_NAME = "RODE-NT-USB-Studio"
+
+SAMPLE_RATE = 48000
+CHANNELS = 2
+BYTES_PER_FRAME = 4  # s16 stereo
+CHUNK_MS = 40
+CHUNK_BYTES = (SAMPLE_RATE * BYTES_PER_FRAME * CHUNK_MS) // 1000
+FFT_SIZE = 4096  # ~85 ms window -> ~11.7 Hz resolution
+
+
+def find_sources():
+    """Return dict with RØDE raw source info and EasyEffects source info (if running)."""
+    rode = {"id": "@DEFAULT_AUDIO_SOURCE@", "target": None, "label": "Default Mic", "found": False}
+    ee = {"id": None, "target": EE_NODE_NAME, "label": "EasyEffects Mic", "found": False}
+    try:
+        out = subprocess.check_output(["wpctl", "status"], text=True, stderr=subprocess.DEVNULL)
+        in_sources = False
+        for line in out.splitlines():
+            if "Sources:" in line:
+                in_sources = True
+                continue
+            if in_sources:
+                if "Source endpoints:" in line or "Streams:" in line or "Video" in line:
+                    break
+                m_rode = re.search(r"(\d+)\.\s+RODE NT-USB", line)
+                if m_rode:
+                    rode = {
+                        "id": m_rode.group(1),
+                        "target": RODE_NODE_NAME,
+                        "label": "RØDE NT-USB",
+                        "found": True,
+                    }
+                m_ee = re.search(r"(\d+)\.\s+EasyEffects Source", line)
+                if m_ee:
+                    ee = {
+                        "id": m_ee.group(1),
+                        "target": EE_NODE_NAME,
+                        "label": "EasyEffects Mic",
+                        "found": True,
+                    }
+    except Exception:
+        pass
+    return rode, ee
+
+
+def get_source_volume(source_id):
+    try:
+        out = subprocess.check_output(["wpctl", "get-volume", source_id], text=True, stderr=subprocess.DEVNULL)
+        m = re.search(r"Volume:\s+([0-9.]+)", out)
+        muted = "[MUTED]" in out
+        if m:
+            return float(m.group(1)), muted
+    except Exception:
+        pass
+    return 0.70, False
+
+
+def set_source_volume(source_id, vol):
+    try:
+        vol = max(0.0, min(1.5, float(vol)))
+        subprocess.run(
+            ["wpctl", "set-volume", source_id, f"{vol:.2f}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def placement_verdict(recent_peak_db, clipped_now):
+    if clipped_now or recent_peak_db >= -1.0:
+        return ("CLIPPING!", "Too loud/close — step back or lower gain", "#ff4d4f")
+    if recent_peak_db >= -6.0:
+        return ("Too Hot / Close", "Back off 5 cm or nudge gain down slightly", "#fa8c16")
+    if recent_peak_db >= -20.0:
+        return ("Sweet Spot!", "Ideal placement & level (-20 to -6 dBFS)", "#52c41a")
+    if recent_peak_db >= -35.0:
+        return ("A Bit Quiet / Far", "Move closer (15–20 cm) or raise gain", "#fadb14")
+    return ("Room Floor / Idle", "Speak into the front (gold dot) at 15–20 cm", "#8c96a6")
+
+
+def compute_quality_score(snr_db, speech_peak_db, speech_rumble_pct, clarity_pct, clip_count):
+    """Return (score_0_100, grade_str, color_hex) or (None, '—', '#8c96a6') if no speech yet."""
+    if snr_db is None or speech_peak_db is None:
+        return None, "Speak...", "#8c96a6"
+
+    # 1. SNR (0..45 pts)
+    if snr_db >= 35.0:
+        snr_pts = 45.0
+    elif snr_db >= 25.0:
+        snr_pts = 32.0 + (snr_db - 25.0) * 1.3
+    elif snr_db >= 15.0:
+        snr_pts = 15.0 + (snr_db - 15.0) * 1.7
+    else:
+        snr_pts = max(0.0, snr_db)
+
+    # 2. Level placement (0..25 pts)
+    if -20.0 <= speech_peak_db <= -6.0:
+        lvl_pts = 25.0
+    elif -26.0 <= speech_peak_db < -20.0 or -6.0 < speech_peak_db <= -2.0:
+        lvl_pts = 19.0
+    elif speech_peak_db > -2.0:
+        lvl_pts = 8.0
+    else:
+        lvl_pts = 11.0
+
+    # 3. Low-end rumble cleanliness during speech (0..20 pts)
+    if speech_rumble_pct <= 5.0:
+        rmb_pts = 20.0
+    elif speech_rumble_pct <= 15.0:
+        rmb_pts = 20.0 - (speech_rumble_pct - 5.0) * 0.6
+    elif speech_rumble_pct <= 35.0:
+        rmb_pts = 14.0 - (speech_rumble_pct - 15.0) * 0.45
+    else:
+        rmb_pts = 3.0
+
+    # 4. Presence / clarity (2-6 kHz) (0..10 pts)
+    if clarity_pct >= 3.0:
+        clr_pts = 10.0
+    elif clarity_pct >= 1.0:
+        clr_pts = 6.5 + (clarity_pct - 1.0) * 1.75
+    elif clarity_pct >= 0.3:
+        clr_pts = 4.5 + (clarity_pct - 0.3) * 2.85
+    else:
+        clr_pts = 3.5
+
+    score = snr_pts + lvl_pts + rmb_pts + clr_pts
+    if clip_count > 0:
+        score -= min(20.0, 10.0 + clip_count * 0.5)
+    score = int(round(max(0.0, min(100.0, score))))
+
+    if score >= 90:
+        return score, "A+", "#52c41a"
+    if score >= 80:
+        return score, "A", "#73d13d"
+    if score >= 68:
+        return score, "B", "#fadb14"
+    if score >= 55:
+        return score, "C", "#fa8c16"
+    return score, "D", "#ff4d4f"
+
+
+class AudioMonitor:
+    def __init__(self, target_name=None):
+        self.target_name = target_name
+        self.lock = threading.Lock()
+        self.running = False
+        self.proc = None
+        self.thread = None
+
+        self._fft_window = np.hanning(FFT_SIZE)
+        self._fft_freqs = np.fft.rfftfreq(FFT_SIZE, 1.0 / SAMPLE_RATE)
+        self._m_rumble = (self._fft_freqs >= 12.0) & (self._fft_freqs < 80.0)
+        self._m_hum50 = (self._fft_freqs >= 44.0) & (self._fft_freqs <= 56.0)
+        self._m_warmth = (self._fft_freqs >= 80.0) & (self._fft_freqs < 250.0)
+        self._m_body = (self._fft_freqs >= 250.0) & (self._fft_freqs < 2000.0)
+        self._m_clarity = (self._fft_freqs >= 2000.0) & (self._fft_freqs < 6000.0)
+        self._m_full = (self._fft_freqs >= 12.0) & (self._fft_freqs < 16000.0)
+
+        self._ring = np.zeros(FFT_SIZE, dtype=np.float64)
+        self._reset_state_unlocked()
+
+    def _reset_state_unlocked(self):
+        self.peak_db = -75.0
+        self.rms_db = -75.0
+        self.peak_hold_db = -75.0
+        self.peak_hold_time = 0.0
+        self.session_max_db = -75.0
+        self.clip_count = 0
+        self.clipped_recently_until = 0.0
+
+        self.recent_peaks = collections.deque(maxlen=40)    # ~1.6s
+        self.rms_history = collections.deque(maxlen=200)    # ~8s for noise floor
+        self.speech_rms_hist = collections.deque(maxlen=80)
+        self.speech_peak_hist = collections.deque(maxlen=80)
+
+        # Live spectral & quality metrics
+        self.noise_rumble_pct = 0.0
+        self.noise_hum50_pct = 0.0
+        self.speech_rumble_pct = 0.0
+        self.speech_clarity_pct = 0.0
+        self.bands = [0.0, 0.0, 0.0, 0.0]  # rumble, warmth, body, clarity (%)
+        self.dc_offset_pct = 0.0
+        self.lr_diff_db = 0.0
+        self.has_speech = False
+        self.error = None
+
+        self.rec_active = False
+        self.rec_target_bytes = 0
+        self.rec_buf = bytearray()
+        self.rec_done_cb = None
+
+    def start(self):
+        self.running = True
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.running = False
+        proc = self.proc
+        if proc:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            self.proc = None
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=1.5)
+
+    def switch_target(self, new_target_name):
+        self.stop()
+        with self.lock:
+            self.target_name = new_target_name
+            self._ring[:] = 0.0
+            self._reset_state_unlocked()
+        self.start()
+
+    def reset_peaks(self):
+        with self.lock:
+            self.peak_hold_db = -75.0
+            self.session_max_db = -75.0
+            self.clip_count = 0
+            self.recent_peaks.clear()
+            self.speech_rms_hist.clear()
+            self.speech_peak_hist.clear()
+            self.has_speech = False
+            self.speech_rumble_pct = 0.0
+            self.speech_clarity_pct = 0.0
+
+    def start_recording(self, seconds, done_cb):
+        with self.lock:
+            self.rec_buf = bytearray()
+            self.rec_target_bytes = int(SAMPLE_RATE * BYTES_PER_FRAME * seconds)
+            self.rec_done_cb = done_cb
+            self.rec_active = True
+
+    def get_snapshot(self):
+        now = time.monotonic()
+        with self.lock:
+            recent_peak = max(self.recent_peaks) if self.recent_peaks else -75.0
+            if self.rms_history:
+                sorted_rms = sorted(self.rms_history)
+                floor_db = sorted_rms[max(0, int(len(sorted_rms) * 0.15))]
+            else:
+                floor_db = -75.0
+
+            snr_db = None
+            speech_peak = None
+            speech_rms = None
+            if len(self.speech_rms_hist) >= 3:
+                speech_rms = float(np.percentile(list(self.speech_rms_hist), 75))
+                speech_peak = float(np.percentile(list(self.speech_peak_hist), 85))
+                snr_db = max(0.0, speech_rms - floor_db)
+
+            score, grade, grade_color = compute_quality_score(
+                snr_db,
+                speech_peak,
+                self.speech_rumble_pct,
+                self.speech_clarity_pct,
+                self.clip_count,
+            )
+
+            rec_progress = 0.0
+            if self.rec_active and self.rec_target_bytes > 0:
+                rec_progress = min(1.0, len(self.rec_buf) / self.rec_target_bytes)
+
+            return {
+                "peak_db": self.peak_db,
+                "rms_db": self.rms_db,
+                "peak_hold_db": self.peak_hold_db,
+                "recent_peak_db": recent_peak,
+                "session_max_db": self.session_max_db,
+                "floor_db": floor_db,
+                "snr_db": snr_db,
+                "speech_rms_db": speech_rms,
+                "noise_rumble_pct": self.noise_rumble_pct,
+                "noise_hum50_pct": self.noise_hum50_pct,
+                "speech_rumble_pct": self.speech_rumble_pct,
+                "speech_clarity_pct": self.speech_clarity_pct,
+                "bands": list(self.bands),
+                "dc_offset_pct": self.dc_offset_pct,
+                "lr_diff_db": self.lr_diff_db,
+                "score": score,
+                "grade": grade,
+                "grade_color": grade_color,
+                "clip_count": self.clip_count,
+                "clipped_now": now < self.clipped_recently_until,
+                "rec_active": self.rec_active,
+                "rec_progress": rec_progress,
+                "error": self.error,
+            }
+
+    def _run(self):
+        cmd = [
+            "pw-cat", "--record",
+            "--format", "s16",
+            "--rate", str(SAMPLE_RATE),
+            "--channels", str(CHANNELS),
+            "--latency", f"{CHUNK_MS}ms",
+        ]
+        if self.target_name:
+            cmd.extend(["--target", self.target_name])
+        cmd.append("-")
+
+        try:
+            self.proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+            )
+        except Exception as e:
+            with self.lock:
+                self.error = str(e)
+            return
+
+        chunk_idx = 0
+        while self.running and self.proc and self.proc.poll() is None:
+            buf = b""
+            while len(buf) < CHUNK_BYTES and self.running:
+                part = self.proc.stdout.read(CHUNK_BYTES - len(buf))
+                if not part:
+                    break
+                buf += part
+            if not buf or len(buf) < 4:
+                break
+
+            raw_i16 = np.frombuffer(buf[: (len(buf) // 4) * 4], dtype=np.int16)
+            data = raw_i16.astype(np.float64) / 32768.0
+            left = data[0::2]
+            right = data[1::2]
+            mono = 0.5 * (left + right)
+
+            mx = float(np.max(np.abs(data)))
+            rms = float(np.sqrt(np.mean(mono * mono)))
+            clips = int(np.sum(np.abs(raw_i16) >= 32760))
+            dc_pct = float(abs(np.mean(mono)) * 100.0)
+
+            l_rms = float(np.sqrt(np.mean(left * left))) + 1e-12
+            r_rms = float(np.sqrt(np.mean(right * right))) + 1e-12
+            lr_diff = 20.0 * math.log10(l_rms / r_rms)
+
+            peak_db = 20.0 * math.log10(mx) if mx > 1e-6 else -75.0
+            rms_db = 20.0 * math.log10(rms) if rms > 1e-6 else -75.0
+            peak_db = max(-75.0, min(0.0, peak_db))
+            rms_db = max(-75.0, min(0.0, rms_db))
+
+            # Update ring buffer for FFT
+            m_len = len(mono)
+            if m_len >= FFT_SIZE:
+                self._ring[:] = mono[-FFT_SIZE:]
+            else:
+                self._ring = np.roll(self._ring, -m_len)
+                self._ring[-m_len:] = mono
+
+            chunk_idx += 1
+            do_fft = (chunk_idx % 2 == 0)
+            fft_vals = None
+            if do_fft:
+                spec = np.abs(np.fft.rfft(self._ring * self._fft_window)) ** 2
+                total = float(np.sum(spec[self._m_full])) + 1e-18
+                p_rumble = 100.0 * float(np.sum(spec[self._m_rumble])) / total
+                p_hum50 = 100.0 * float(np.sum(spec[self._m_hum50])) / total
+                p_warmth = 100.0 * float(np.sum(spec[self._m_warmth])) / total
+                p_body = 100.0 * float(np.sum(spec[self._m_body])) / total
+                p_clarity = 100.0 * float(np.sum(spec[self._m_clarity])) / total
+                fft_vals = (p_rumble, p_hum50, p_warmth, p_body, p_clarity)
+
+            now = time.monotonic()
+            cb_to_call = None
+            recorded_bytes = None
+
+            with self.lock:
+                self.peak_db = peak_db
+                self.rms_db = rms_db
+                self.recent_peaks.append(peak_db)
+                self.rms_history.append(rms_db)
+                self.dc_offset_pct = 0.85 * self.dc_offset_pct + 0.15 * dc_pct
+                self.lr_diff_db = 0.85 * self.lr_diff_db + 0.15 * lr_diff
+
+                # Estimate current floor to distinguish speech vs ambient
+                if len(self.rms_history) >= 10:
+                    sorted_rms = sorted(self.rms_history)
+                    cur_floor = sorted_rms[max(0, int(len(sorted_rms) * 0.15))]
+                else:
+                    cur_floor = -60.0
+
+                is_speech = (rms_db > cur_floor + 8.5) and (rms_db > -48.0)
+                if is_speech:
+                    self.has_speech = True
+                    self.speech_rms_hist.append(rms_db)
+                    self.speech_peak_hist.append(peak_db)
+
+                if fft_vals:
+                    p_rumble, p_hum50, p_warmth, p_body, p_clarity = fft_vals
+                    alpha = 0.25
+                    self.bands = [
+                        (1 - alpha) * self.bands[0] + alpha * p_rumble,
+                        (1 - alpha) * self.bands[1] + alpha * p_warmth,
+                        (1 - alpha) * self.bands[2] + alpha * p_body,
+                        (1 - alpha) * self.bands[3] + alpha * p_clarity,
+                    ]
+                    if is_speech:
+                        a_sp = 0.25 if self.speech_rumble_pct > 0 else 1.0
+                        self.speech_rumble_pct = (1 - a_sp) * self.speech_rumble_pct + a_sp * p_rumble
+                        self.speech_clarity_pct = (1 - a_sp) * self.speech_clarity_pct + a_sp * p_clarity
+                    else:
+                        a_nf = 0.15 if self.noise_rumble_pct > 0 else 1.0
+                        self.noise_rumble_pct = (1 - a_nf) * self.noise_rumble_pct + a_nf * p_rumble
+                        self.noise_hum50_pct = (1 - a_nf) * self.noise_hum50_pct + a_nf * p_hum50
+
+                if peak_db >= self.peak_hold_db or (now - self.peak_hold_time) > 1.6:
+                    self.peak_hold_db = peak_db
+                    self.peak_hold_time = now
+                else:
+                    self.peak_hold_db = max(peak_db, self.peak_hold_db - 0.6)
+
+                if peak_db > self.session_max_db:
+                    self.session_max_db = peak_db
+
+                if clips > 0:
+                    self.clip_count += clips
+                    self.clipped_recently_until = now + 1.5
+
+                if self.rec_active:
+                    self.rec_buf.extend(buf)
+                    if len(self.rec_buf) >= self.rec_target_bytes:
+                        self.rec_active = False
+                        recorded_bytes = bytes(self.rec_buf[: self.rec_target_bytes])
+                        cb_to_call = self.rec_done_cb
+                        self.rec_done_cb = None
+
+            if cb_to_call and recorded_bytes:
+                threading.Thread(target=cb_to_call, args=(recorded_bytes,), daemon=True).start()
+
+
+def run_cli(use_ee=False):
+    rode, ee = find_sources()
+    src = ee if (use_ee and ee["found"]) else rode
+    vol, muted = get_source_volume(rode["id"])
+    mon = AudioMonitor(src["target"])
+    mon.start()
+
+    print(f"\033[1m{src['label']} Live Placement & Quality Meter\033[0m  (Input gain: {int(round(vol*100))}%{' [MUTED]' if muted else ''})")
+    print("Sweet spot: \033[32m-20 to -6 dBFS\033[0m  |  Target SNR: \033[32m30+ dB\033[0m  |  Press Ctrl+C to quit\n")
+
+    try:
+        while True:
+            s = mon.get_snapshot()
+            if s["error"]:
+                print(f"\nError: {s['error']}", file=sys.stderr)
+                break
+            peak = s["peak_db"]
+            hold = s["peak_hold_db"]
+            verdict, _, _ = placement_verdict(s["recent_peak_db"], s["clipped_now"])
+
+            width = 36
+            pos = int(max(0, min(width, ((peak + 60.0) / 60.0) * width)))
+            hold_pos = int(max(0, min(width - 1, ((hold + 60.0) / 60.0) * width)))
+            sweet_lo = int(((60.0 - 20.0) / 60.0) * width)
+            sweet_hi = int(((60.0 - 6.0) / 60.0) * width)
+
+            chars = []
+            for i in range(width):
+                if i == hold_pos and hold > -58:
+                    chars.append("\033[97m|\033[0m")
+                elif i < pos:
+                    if i >= sweet_hi:
+                        chars.append("\033[31m█\033[0m")
+                    elif i >= sweet_lo:
+                        chars.append("\033[32m█\033[0m")
+                    else:
+                        chars.append("\033[33m█\033[0m")
+                else:
+                    chars.append("\033[90m░\033[0m")
+            bar = "".join(chars)
+
+            snr_txt = f"{s['snr_db']:4.1f}dB" if s["snr_db"] is not None else "  --  "
+            sc_txt = f"{s['grade']}({s['score']})" if s["score"] is not None else "  --  "
+            line = (
+                f"\r[{bar}] Pk:{peak:5.1f} SNR:{snr_txt} "
+                f"Rmb:{s['noise_rumble_pct']:4.0f}% Clr:{s['speech_clarity_pct']:4.1f}% "
+                f"Qual:{sc_txt:<7} {verdict:<17}"
+            )
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            time.sleep(0.05)
+    except KeyboardInterrupt:
+        print("\n")
+    finally:
+        mon.stop()
+
+
+def run_gui():
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk, GLib, Gtk
+
+    rode, ee = find_sources()
+    mon = AudioMonitor(rode["target"])
+    mon.start()
+
+    css = b"""
+    window {
+        background-color: #161920;
+        color: #e6ebf2;
+    }
+    .title-lbl {
+        font-size: 14px;
+        font-weight: 700;
+        color: #f4f7fb;
+    }
+    .sub-lbl {
+        font-size: 11px;
+        color: #8b95a5;
+    }
+    .section-hdr {
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.6px;
+        color: #7d8798;
+    }
+    .stat-val {
+        font-size: 13px;
+        font-weight: 700;
+        font-family: monospace;
+        color: #e6ebf2;
+    }
+    .stat-key {
+        font-size: 10px;
+        color: #7d8798;
+    }
+    .card {
+        border-radius: 8px;
+        padding: 9px 12px;
+        background-color: #202530;
+    }
+    .verdict-title {
+        font-size: 14px;
+        font-weight: 700;
+    }
+    .verdict-tip {
+        font-size: 11px;
+        color: #b7c0ce;
+    }
+    .grade-big {
+        font-size: 20px;
+        font-weight: 800;
+        font-family: monospace;
+    }
+    button {
+        background-image: none;
+        background-color: #262c38;
+        color: #e6ebf2;
+        border: 1px solid #353d4d;
+        border-radius: 6px;
+        padding: 5px 10px;
+        font-size: 12px;
+    }
+    button:hover {
+        background-color: #303847;
+    }
+    button:checked {
+        background-color: #2d4f38;
+        border-color: #52c41a;
+        color: #ffffff;
+    }
+    button.accent {
+        background-color: #1f6feb;
+        border-color: #388bfd;
+        color: #ffffff;
+        font-weight: 600;
+    }
+    button.accent:hover {
+        background-color: #2c7bf2;
+    }
+    scale trough {
+        background-color: #2a3140;
+        min-height: 6px;
+        border-radius: 3px;
+    }
+    scale highlight {
+        background-color: #388bfd;
+        border-radius: 3px;
+    }
+    """
+    provider = Gtk.CssProvider()
+    provider.load_from_data(css)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+
+    class MicWidget(Gtk.Window):
+        def __init__(self):
+            super().__init__(title="RØDE NT-USB Placement & Quality Tester")
+            self.set_default_size(500, 465)
+            self.set_resizable(False)
+            self.set_border_width(14)
+            self.set_keep_above(True)
+
+            self.rode_info = rode
+            self.ee_info = ee
+            self.active_mode = "raw"  # "raw" or "ee"
+            self.snap = mon.get_snapshot()
+            self.updating_slider = False
+
+            root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            self.add(root)
+
+            # Header
+            hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            self.title_lbl = Gtk.Label(label=f"{rode['label']}  •  Placement & Quality", xalign=0)
+            self.title_lbl.get_style_context().add_class("title-lbl")
+            s = Gtk.Label(label="Front (gold dot) at 15–20 cm • Target: -20 to -6 dBFS & 30+ dB SNR", xalign=0)
+            s.get_style_context().add_class("sub-lbl")
+            title_box.pack_start(self.title_lbl, False, False, 0)
+            title_box.pack_start(s, False, False, 0)
+            hdr.pack_start(title_box, True, True, 0)
+
+            self.pin_btn = Gtk.ToggleButton(label="Pin")
+            self.pin_btn.set_active(True)
+            self.pin_btn.set_tooltip_text("Keep window always on top")
+            self.pin_btn.connect("toggled", lambda b: self.set_keep_above(b.get_active()))
+            hdr.pack_end(self.pin_btn, False, False, 0)
+            root.pack_start(hdr, False, False, 0)
+
+            # Source A/B Row (RØDE Raw vs EasyEffects Filtered)
+            src_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            slbl = Gtk.Label(label="Monitor:", xalign=0)
+            slbl.get_style_context().add_class("sub-lbl")
+            src_row.pack_start(slbl, False, False, 0)
+
+            self.btn_raw = Gtk.ToggleButton(label="RØDE Raw")
+            self.btn_raw.set_active(True)
+            self.btn_raw.connect("toggled", self.on_toggle_raw)
+            src_row.pack_start(self.btn_raw, False, False, 0)
+
+            self.btn_ee_src = Gtk.ToggleButton(label="EasyEffects Mic")
+            self.btn_ee_src.set_sensitive(self.ee_info["found"])
+            self.btn_ee_src.set_tooltip_text("Compare live against EasyEffects processed mic")
+            self.btn_ee_src.connect("toggled", self.on_toggle_ee)
+            src_row.pack_start(self.btn_ee_src, False, False, 0)
+
+            self.ee_status_lbl = Gtk.Label(
+                label=("EasyEffects active" if self.ee_info["found"] else "Launch EasyEffects to A/B"),
+                xalign=1,
+            )
+            self.ee_status_lbl.get_style_context().add_class("sub-lbl")
+            src_row.pack_end(self.ee_status_lbl, True, True, 0)
+            root.pack_start(src_row, False, False, 0)
+
+            # Live Cairo VU Meter
+            self.meter = Gtk.DrawingArea()
+            self.meter.set_size_request(472, 60)
+            self.meter.connect("draw", self.on_draw_meter)
+            root.pack_start(self.meter, False, False, 0)
+
+            # Placement Verdict + Quality Grade Card
+            vcard = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            vcard.get_style_context().add_class("card")
+
+            vleft = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            self.verdict_lbl = Gtk.Label(xalign=0)
+            self.verdict_lbl.get_style_context().add_class("verdict-title")
+            self.tip_lbl = Gtk.Label(xalign=0)
+            self.tip_lbl.get_style_context().add_class("verdict-tip")
+            vleft.pack_start(self.verdict_lbl, False, False, 0)
+            vleft.pack_start(self.tip_lbl, False, False, 0)
+            vcard.pack_start(vleft, True, True, 0)
+
+            vright = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            gk = Gtk.Label(label="QUALITY", xalign=1)
+            gk.get_style_context().add_class("stat-key")
+            self.grade_lbl = Gtk.Label(label="Speak...", xalign=1)
+            self.grade_lbl.get_style_context().add_class("grade-big")
+            vright.pack_start(gk, False, False, 0)
+            vright.pack_start(self.grade_lbl, False, False, 0)
+            vcard.pack_end(vright, False, False, 0)
+            root.pack_start(vcard, False, False, 0)
+
+            # Quality & Level Metrics Card
+            qcard = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            qcard.get_style_context().add_class("card")
+
+            qhdr = Gtk.Label(label="LIVE AUDIO QUALITY METRICS", xalign=0)
+            qhdr.get_style_context().add_class("section-hdr")
+            qcard.pack_start(qhdr, False, False, 0)
+
+            row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10, homogeneous=True)
+            self.val_snr = self._add_stat(row1, "SNR (30+ dB)")
+            self.val_floor = self._add_stat(row1, "ROOM FLOOR")
+            self.val_rumble = self._add_stat(row1, "RUMBLE <80Hz")
+            self.val_hum50 = self._add_stat(row1, "50Hz HUM")
+            qcard.pack_start(row1, False, False, 0)
+
+            row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10, homogeneous=True)
+            self.val_peak = self._add_stat(row2, "PEAK / MAX")
+            self.val_clarity = self._add_stat(row2, "CLARITY 2-6k")
+            self.val_lr = self._add_stat(row2, "L/R & DC")
+            self.val_clips = self._add_stat(row2, "CLIPS")
+            qcard.pack_start(row2, False, False, 0)
+
+            # 4-Band Live Spectrum Visualizer
+            self.spectrum = Gtk.DrawingArea()
+            self.spectrum.set_size_request(448, 56)
+            self.spectrum.connect("draw", self.on_draw_spectrum)
+            qcard.pack_start(self.spectrum, False, False, 0)
+
+            root.pack_start(qcard, False, False, 0)
+
+            # Gain slider
+            gain_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            glbl = Gtk.Label(label="RØDE Gain", xalign=0)
+            glbl.get_style_context().add_class("sub-lbl")
+            gain_row.pack_start(glbl, False, False, 0)
+
+            vol, _ = get_source_volume(self.rode_info["id"])
+            self.gain_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 20, 100, 1)
+            self.gain_scale.set_draw_value(False)
+            self.gain_scale.set_value(int(round(vol * 100)))
+            self.gain_scale.connect("value-changed", self.on_gain_changed)
+            gain_row.pack_start(self.gain_scale, True, True, 0)
+
+            self.gain_val_lbl = Gtk.Label(label=f"{int(round(vol * 100))}%", xalign=1)
+            self.gain_val_lbl.set_width_chars(5)
+            self.gain_val_lbl.get_style_context().add_class("stat-val")
+            gain_row.pack_end(self.gain_val_lbl, False, False, 0)
+            root.pack_start(gain_row, False, False, 0)
+
+            # Action buttons
+            btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.rec_btn = Gtk.Button(label="Record & Play (4s)")
+            self.rec_btn.get_style_context().add_class("accent")
+            self.rec_btn.connect("clicked", self.on_record_play)
+            btn_row.pack_start(self.rec_btn, True, True, 0)
+
+            reset_btn = Gtk.Button(label="Reset Stats")
+            reset_btn.connect("clicked", lambda _: mon.reset_peaks())
+            btn_row.pack_start(reset_btn, False, False, 0)
+
+            ee_btn = Gtk.Button(label="EasyEffects + Preset")
+            ee_btn.set_tooltip_text(f"Open EasyEffects and load {EE_PRESET_NAME}")
+            ee_btn.connect("clicked", self.on_open_easyeffects)
+            btn_row.pack_start(ee_btn, False, False, 0)
+
+            root.pack_start(btn_row, False, False, 0)
+
+            self.connect("destroy", self.on_destroy)
+            GLib.timeout_add(33, self.on_tick)
+            GLib.timeout_add(1500, self.on_sync_env)
+
+        def _add_stat(self, parent, title):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            k = Gtk.Label(label=title, xalign=0)
+            k.get_style_context().add_class("stat-key")
+            v = Gtk.Label(label="—", xalign=0)
+            v.get_style_context().add_class("stat-val")
+            box.pack_start(k, False, False, 0)
+            box.pack_start(v, False, False, 0)
+            parent.pack_start(box, True, True, 0)
+            return v
+
+        def on_toggle_raw(self, btn):
+            if btn.get_active() and self.active_mode != "raw":
+                self.active_mode = "raw"
+                self.btn_ee_src.set_active(False)
+                mon.switch_target(self.rode_info["target"])
+            elif not btn.get_active() and self.active_mode == "raw":
+                btn.set_active(True)
+
+        def on_toggle_ee(self, btn):
+            if btn.get_active() and self.active_mode != "ee":
+                if not self.ee_info["found"]:
+                    btn.set_active(False)
+                    return
+                self.active_mode = "ee"
+                self.btn_raw.set_active(False)
+                mon.switch_target(self.ee_info["target"])
+            elif not btn.get_active() and self.active_mode == "ee":
+                btn.set_active(True)
+
+        def on_gain_changed(self, scale):
+            if self.updating_slider:
+                return
+            pct = int(round(scale.get_value()))
+            self.gain_val_lbl.set_text(f"{pct}%")
+            set_source_volume(self.rode_info["id"], pct / 100.0)
+
+        def on_sync_env(self):
+            self.rode_info, self.ee_info = find_sources()
+            self.btn_ee_src.set_sensitive(self.ee_info["found"])
+            if self.ee_info["found"]:
+                self.ee_status_lbl.set_text("EasyEffects active")
+            else:
+                self.ee_status_lbl.set_text("Launch EasyEffects to A/B")
+                if self.active_mode == "ee":
+                    self.active_mode = "raw"
+                    self.btn_ee_src.set_active(False)
+                    self.btn_raw.set_active(True)
+                    mon.switch_target(self.rode_info["target"])
+
+            vol, muted = get_source_volume(self.rode_info["id"])
+            pct = int(round(vol * 100))
+            self.updating_slider = True
+            self.gain_scale.set_value(max(20, min(100, pct)))
+            self.gain_val_lbl.set_text(f"{pct}%" + (" (M)" if muted else ""))
+            self.updating_slider = False
+            return True
+
+        def on_open_easyeffects(self, _btn):
+            def _launch():
+                try:
+                    subprocess.Popen(
+                        ["easyeffects"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    time.sleep(1.5)
+                    subprocess.run(
+                        ["easyeffects", "-l", EE_PRESET_NAME],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                except Exception:
+                    pass
+            threading.Thread(target=_launch, daemon=True).start()
+
+        def on_record_play(self, _btn):
+            if self.snap.get("rec_active"):
+                return
+            self.rec_btn.set_sensitive(False)
+            mon.start_recording(4.0, self._handle_recorded_audio)
+
+        def _handle_recorded_audio(self, pcm_bytes):
+            GLib.idle_add(self._set_rec_label, "Playing back...")
+            tmp_path = None
+            try:
+                fd, tmp_path = tempfile.mkstemp(prefix="rode_check_", suffix=".wav")
+                os.close(fd)
+                with wave.open(tmp_path, "wb") as wf:
+                    wf.setnchannels(CHANNELS)
+                    wf.setsampwidth(2)
+                    wf.setframerate(SAMPLE_RATE)
+                    wf.writeframes(pcm_bytes)
+                subprocess.run(
+                    ["pw-play", tmp_path],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                GLib.idle_add(self._finish_rec_play)
+
+        def _set_rec_label(self, txt):
+            self.rec_btn.set_label(txt)
+            return False
+
+        def _finish_rec_play(self):
+            self.rec_btn.set_label("Record & Play (4s)")
+            self.rec_btn.set_sensitive(True)
+            return False
+
+        def on_tick(self):
+            self.snap = mon.get_snapshot()
+            s = self.snap
+            verdict, tip, color = placement_verdict(s["recent_peak_db"], s["clipped_now"])
+            self.verdict_lbl.set_markup(f'<span foreground="{color}"><b>{verdict}</b></span>')
+            self.tip_lbl.set_text(tip)
+
+            # Quality badge
+            if s["score"] is not None:
+                self.grade_lbl.set_markup(
+                    f'<span foreground="{s["grade_color"]}">{s["grade"]}</span>'
+                    f'<span size="small" foreground="#9aa4b2"> {s["score"]}</span>'
+                )
+            else:
+                self.grade_lbl.set_markup('<span size="small" foreground="#8c96a6">Speak...</span>')
+
+            # Row 1: SNR, Room Floor, Rumble <80Hz, 50Hz Hum
+            if s["snr_db"] is not None:
+                sc = "#52c41a" if s["snr_db"] >= 28 else ("#fadb14" if s["snr_db"] >= 18 else "#ff4d4f")
+                self.val_snr.set_markup(f'<span foreground="{sc}">{s["snr_db"]:.1f} dB</span>')
+            else:
+                self.val_snr.set_text("—")
+
+            fc = "#52c41a" if s["floor_db"] <= -58 else ("#fadb14" if s["floor_db"] <= -48 else "#ff4d4f")
+            self.val_floor.set_markup(f'<span foreground="{fc}">{s["floor_db"]:.1f} dB</span>')
+
+            rmb = s["noise_rumble_pct"]
+            rc = "#52c41a" if rmb < 20 else ("#fadb14" if rmb < 55 else "#ff4d4f")
+            self.val_rumble.set_markup(f'<span foreground="{rc}">{rmb:.0f}%</span>')
+
+            h50 = s["noise_hum50_pct"]
+            hc = "#52c41a" if h50 < 10 else ("#fadb14" if h50 < 30 else "#ff4d4f")
+            self.val_hum50.set_markup(f'<span foreground="{hc}">{h50:.0f}%</span>')
+
+            # Row 2: Peak/Max, Clarity, L/R & DC, Clips
+            self.val_peak.set_text(f"{s['peak_db']:.0f} / {s['session_max_db']:.0f}")
+
+            clr = s["speech_clarity_pct"]
+            if s["snr_db"] is not None:
+                cc = "#52c41a" if clr >= 2.0 else ("#fadb14" if clr >= 0.5 else "#fa8c16")
+                self.val_clarity.set_markup(f'<span foreground="{cc}">{clr:.1f}%</span>')
+            else:
+                self.val_clarity.set_text("—")
+
+            self.val_lr.set_text(f"{s['lr_diff_db']:+.1f}dB")
+
+            clips = s["clip_count"]
+            if clips > 0:
+                self.val_clips.set_markup(f'<span foreground="#ff4d4f"><b>{clips}</b></span>')
+            else:
+                self.val_clips.set_markup('<span foreground="#52c41a">0</span>')
+
+            if s["rec_active"]:
+                secs_left = max(0.0, 4.0 * (1.0 - s["rec_progress"]))
+                self.rec_btn.set_label(f"Recording... {secs_left:.1f}s")
+
+            self.meter.queue_draw()
+            self.spectrum.queue_draw()
+            return True
+
+        def on_draw_meter(self, widget, cr):
+            w = widget.get_allocated_width()
+            s = self.snap
+
+            def db_to_x(db):
+                clamped = max(-60.0, min(0.0, db))
+                return ((clamped + 60.0) / 60.0) * w
+
+            bar_y = 18
+            bar_h = 22
+
+            x_sw1 = db_to_x(-20.0)
+            x_sw2 = db_to_x(-6.0)
+            cr.set_source_rgba(0.32, 0.77, 0.10, 0.20)
+            cr.rectangle(x_sw1, 2, x_sw2 - x_sw1, 13)
+            cr.fill()
+            cr.set_source_rgba(0.45, 0.88, 0.25, 0.95)
+            cr.set_font_size(10)
+            cr.move_to(x_sw1 + 6, 12)
+            cr.show_text("SWEET SPOT (-20 to -6)")
+
+            cr.set_source_rgb(0.15, 0.17, 0.22)
+            cr.rectangle(0, bar_y, w, bar_h)
+            cr.fill()
+
+            peak_x = db_to_x(s["peak_db"])
+            if peak_x > 1:
+                x_yel = db_to_x(-20.0)
+                x_org = db_to_x(-6.0)
+                x_red = db_to_x(-2.0)
+
+                seg1 = min(peak_x, x_yel)
+                if seg1 > 0:
+                    cr.set_source_rgb(0.85, 0.72, 0.18)
+                    cr.rectangle(0, bar_y, seg1, bar_h)
+                    cr.fill()
+                if peak_x > x_yel:
+                    cr.set_source_rgb(0.32, 0.77, 0.16)
+                    cr.rectangle(x_yel, bar_y, min(peak_x, x_org) - x_yel, bar_h)
+                    cr.fill()
+                if peak_x > x_org:
+                    cr.set_source_rgb(0.98, 0.55, 0.09)
+                    cr.rectangle(x_org, bar_y, min(peak_x, x_red) - x_org, bar_h)
+                    cr.fill()
+                if peak_x > x_red:
+                    cr.set_source_rgb(1.0, 0.28, 0.30)
+                    cr.rectangle(x_red, bar_y, peak_x - x_red, bar_h)
+                    cr.fill()
+
+            rms_x = db_to_x(s["rms_db"])
+            if rms_x > 1:
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.28)
+                cr.rectangle(0, bar_y + bar_h - 5, rms_x, 5)
+                cr.fill()
+
+            if s["peak_hold_db"] > -59.0:
+                hx = db_to_x(s["peak_hold_db"])
+                cr.set_source_rgb(0.98, 0.99, 1.0)
+                cr.rectangle(max(0, hx - 1.5), bar_y - 1, 3, bar_h + 2)
+                cr.fill()
+
+            cr.set_source_rgba(0.45, 0.88, 0.25, 0.6)
+            cr.set_line_width(1.2)
+            for gx in (x_sw1, x_sw2):
+                cr.move_to(gx, bar_y - 2)
+                cr.line_to(gx, bar_y + bar_h + 2)
+            cr.stroke()
+
+            cr.set_font_size(9.5)
+            for db in (-60, -48, -36, -24, -18, -12, -6, 0):
+                tx = db_to_x(db)
+                cr.set_source_rgba(0.55, 0.60, 0.68, 0.8)
+                cr.move_to(tx, bar_y + bar_h + 1)
+                cr.line_to(tx, bar_y + bar_h + 5)
+                cr.stroke()
+                offset = -10 if db == 0 else (2 if db == -60 else -8)
+                cr.move_to(tx + offset, bar_y + bar_h + 16)
+                cr.show_text(str(db))
+            return False
+
+        def on_draw_spectrum(self, widget, cr):
+            w = widget.get_allocated_width()
+            h = widget.get_allocated_height()
+            bands = self.snap["bands"]
+            specs = [
+                ("Rumble <80Hz", bands[0], (0.95, 0.35, 0.35)),
+                ("Warmth 80-250", bands[1], (0.95, 0.72, 0.20)),
+                ("Body 250-2k", bands[2], (0.28, 0.68, 0.98)),
+                ("Clarity 2-6k", bands[3], (0.35, 0.82, 0.28)),
+            ]
+            gap = 10
+            col_w = (w - gap * 3) / 4.0
+            bar_top = 14
+            bar_h = h - 30
+
+            cr.set_font_size(9.5)
+            for idx, (name, pct, rgb) in enumerate(specs):
+                x = idx * (col_w + gap)
+                # Label & %
+                cr.set_source_rgba(0.70, 0.75, 0.82, 0.9)
+                cr.move_to(x, 10)
+                cr.show_text(f"{pct:4.0f}%")
+
+                # Track
+                cr.set_source_rgb(0.13, 0.15, 0.20)
+                cr.rectangle(x, bar_top, col_w, bar_h)
+                cr.fill()
+
+                # Fill (sqrt scaling so small clarity % is still clearly visible)
+                fill_frac = max(0.0, min(1.0, math.sqrt(max(0.0, pct) / 100.0)))
+                fill_w = col_w * fill_frac
+                cr.set_source_rgb(*rgb)
+                cr.rectangle(x, bar_top, fill_w, bar_h)
+                cr.fill()
+
+                # Band caption below
+                cr.set_source_rgba(0.55, 0.60, 0.68, 0.9)
+                cr.move_to(x, h - 3)
+                cr.show_text(name)
+            return False
+
+        def on_destroy(self, _win):
+            mon.stop()
+            Gtk.main_quit()
+
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    win = MicWidget()
+    win.show_all()
+    Gtk.main()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="RØDE NT-USB Live Mic Placement & Audio Quality Tester")
+    parser.add_argument("--cli", action="store_true", help="Run as a live terminal meter instead of GTK widget")
+    parser.add_argument("--easyeffects", action="store_true", help="Monitor EasyEffects processed mic in CLI mode")
+    args = parser.parse_args()
+    if args.cli:
+        run_cli(use_ee=args.easyeffects)
+    else:
+        run_gui()
+
+
+if __name__ == "__main__":
+    main()
