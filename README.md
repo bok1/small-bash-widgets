@@ -22,14 +22,37 @@ A `btop`-inspired full-screen terminal audio studio for **PipeWire** microphones
 
 ---
 
+### `cam-tui` — Full-Screen TrueColor Terminal Webcam Studio & Lighting Coach
+
+A live 30 fps V4L2 camera widget powered by `ffmpeg` + `numpy` + `Pillow` (zero OpenCV needed).
+
+#### 4 Instant-Switch Views (`1`–`4`)
+1. **`[1]` TrueColor HD** — Full-window 24-bit half-block (`▀`) live webcam with optional Rule-of-Thirds & eye-line framing grid (`[G]`).
+2. **`[2]` Studio Coach** — Live preview + real-time **Camera Quality Grade (`A+`–`D`)**, Face Exposure, Backlight detector, Left/Right lighting balance, Laplacian Sharpness, White Balance, live Exposure Histogram, and lighting/framing tips.
+3. **`[3]` Color ASCII** — Retro TrueColor luminance ASCII art camera feed.
+4. **`[4]` Neon Edge** — High-res 2×4 Braille Sobel edge vision.
+
+#### Hotkeys (`cam-tui`)
+| Key | Action |
+|---|---|
+| `1` – `4` | Switch live view (TrueColor HD / Studio Coach / Color ASCII / Neon Edge) |
+| `Space` | Save full-res PNG snapshot to `~/Pictures/` |
+| `V` | Start/Stop MP4 video recording to `~/Videos/` |
+| `G` / `M` | Toggle Rule-of-Thirds eye-line grid / Selfie mirror flip |
+| `+` / `-` (`↑`/`↓`) | Adjust preview brightness boost |
+| `C` | Cycle between `/dev/video*` camera devices |
+| `Q` / `Esc` | Quit |
+
+---
+
 ## Requirements (Ubuntu / PipeWire)
 
-- Linux with **PipeWire** (`pw-cat`, `pw-play`, `wpctl`)
-- Python 3 + `numpy` (and `python3-gi` + GTK3 for optional `rode-mic-test` GUI)
+- Linux with **PipeWire** (`pw-cat`, `pw-play`, `wpctl`) and **ffmpeg** (for `cam-tui`)
+- Python 3 + `numpy` + `Pillow` (and `python3-gi` + GTK3 for optional `rode-mic-test` GUI)
 - Optional: `easyeffects` + `lsp-plugins-lv2` for live filtered A/B comparison
 
 ```bash
-sudo apt update && sudo apt install -y python3-numpy easyeffects lsp-plugins-lv2
+sudo apt update && sudo apt install -y python3-numpy python3-pil ffmpeg easyeffects lsp-plugins-lv2
 ```
 
 ## Install

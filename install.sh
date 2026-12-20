@@ -8,7 +8,8 @@ EE_INPUT_DIR="${HOME}/.config/easyeffects/input"
 mkdir -p "${BIN_DIR}"
 ln -sf "${REPO_DIR}/mic-tui/mic-tui" "${BIN_DIR}/mic-tui"
 ln -sf "${REPO_DIR}/mic-tui/rode-mic-test" "${BIN_DIR}/rode-mic-test"
-chmod +x "${REPO_DIR}/mic-tui/mic-tui" "${REPO_DIR}/mic-tui/rode-mic-test"
+ln -sf "${REPO_DIR}/cam-tui/cam-tui" "${BIN_DIR}/cam-tui"
+chmod +x "${REPO_DIR}/mic-tui/mic-tui" "${REPO_DIR}/mic-tui/rode-mic-test" "${REPO_DIR}/cam-tui/cam-tui"
 
 if command -v easyeffects >/dev/null 2>&1 || [ -d "${HOME}/.config/easyeffects" ]; then
     mkdir -p "${EE_INPUT_DIR}"
@@ -19,5 +20,6 @@ fi
 echo "Linked widgets into ${BIN_DIR}:"
 echo "  mic-tui       -> ${REPO_DIR}/mic-tui/mic-tui"
 echo "  rode-mic-test -> ${REPO_DIR}/mic-tui/rode-mic-test"
+echo "  cam-tui       -> ${REPO_DIR}/cam-tui/cam-tui"
 echo ""
-echo "Run 'mic-tui' in any terminal to start!"
+echo "Run 'mic-tui' or 'cam-tui' in any terminal to start!"
