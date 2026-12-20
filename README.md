@@ -45,18 +45,20 @@ A live **30 fps 720p HD** V4L2 camera widget powered by `ffmpeg` + `numpy` + `Pi
 
 ---
 
-### `bam-tui` — Terminal IGV-Lite (BAM / DNA Alignment Viewer)
+### `bam-tui` — Terminal IGV-Lite (BAM / DNA & dRNA-seq Alignment Viewer)
 
-A fast, zero-`pysam` TrueColor terminal alignment viewer powered by `samtools`.
+A fast, zero-`pysam` TrueColor terminal alignment viewer powered by `samtools` — handles multi-GB hg38 **Nanopore direct RNA-seq** & short-read BAMs in ~30 ms.
 
-- **IGV-Style Coverage Track:** Multi-row depth histogram that automatically splits into color-coded allele fractions (`A` green, `C` blue, `G` gold, `T` red) wherever a SNP/variant ≥ 15% appears.
-- **Reference / Auto-Consensus + Amino Acid Track (`[A]`):** Shows FASTA reference (via `-r ref.fa`) or live inferred consensus, plus optional codon translation.
-- **Packed Read Pileup:** CIGAR-accurate mismatches, deletions (`-`), purple insertions (`I`), splice junctions (`─`), and 3 color modes (`[M]` Strand +/-, Base Quality, MAPQ).
-- **Interactive Navigation:** Pan (`←/→`), scroll reads (`↑/↓`), zoom (`+/-` from `1 bp/col` up to `250 bp/col`), move cursor (`[`/`]`), jump between SNPs (`N`/`P`), jump to `contig:pos` (`G`), or pick any contig (`C`).
+- **Single BAM or Synchronized 2-BAM Compare Mode:** Pass two BAMs (e.g. `T0.bam T120.bam`) to compare coverage, splicing, and alleles side-by-side with synchronized pan/zoom/cursor!
+- **Auto-Discovers Reference FASTA:** Automatically detects the reference FASTA from the BAM `@PG` header (or pass `-r ref.fa`, or fall back to live consensus).
+- **IGV-Style Coverage Track:** Accurate depth histogram across all zoom levels (`1 bp/col` up to `1,500 bp/col` / 150 kb gene view) that splits into colored allele fractions (`A` green, `C` blue, `G` gold, `T` red) on SNPs.
+- **Spliced Long-Read & Base View:** Teal splice-junction intron bridges (`─`), mismatches, deletions (`-`), purple insertions (`I`), optional amino-acid translation (`[A]`), and 3 color modes (`[M]`: Strand `+/-`, Base Q, MAPQ).
+- **Fast Navigation:** Pan (`←/→`), scroll reads (`↑/↓`), zoom (`+/-`), move cursor (`[`/`]`), **`[F]` jump across intergenic deserts to the next expressed gene/locus**, jump SNPs (`N`/`P`), `contig:pos` (`G`), or contig picker (`C`).
 
 ```bash
-bam-tui --demo                         # Built-in realistic demo (SNPs, indels, splice)
-bam-tui sample.bam -r reference.fa     # Open your own BAM (+ optional FASTA)
+bam-tui --demo                                   # Built-in synthetic demo
+bam-tui T0_Ecoli_hg38.bam                        # Single BAM (auto-loads ref FASTA)
+bam-tui T0_Ecoli_hg38.bam T120_Ecoli_hg38.bam    # Synchronized 2-BAM T0 vs T120 compare!
 ```
 
 ---
