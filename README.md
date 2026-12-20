@@ -22,12 +22,12 @@ A `btop`-inspired full-screen terminal audio studio for **PipeWire** microphones
 
 ---
 
-### `cam-tui` — Full-Screen TrueColor Terminal Webcam Studio & Lighting Coach
+### `cam-tui` — Full-Screen TrueColor & Kitty-HD Terminal Webcam Studio
 
-A live 30 fps V4L2 camera widget powered by `ffmpeg` + `numpy` + `Pillow` (zero OpenCV needed).
+A live **30 fps 720p HD** V4L2 camera widget powered by `ffmpeg` + `numpy` + `Pillow` (zero OpenCV needed). Automatically uses the **Kitty Graphics Protocol** for true crisp pixel video inside `kitty` (run `cam-tui --kitty` from any terminal to pop open the HD Kitty viewport!).
 
 #### 4 Instant-Switch Views (`1`–`4`)
-1. **`[1]` TrueColor HD** — Full-window 24-bit half-block (`▀`) live webcam with optional Rule-of-Thirds & eye-line framing grid (`[G]`).
+1. **`[1]` HD Video** — Full-window native Kitty HD pixels (or 24-bit half-block fallback) with optional Rule-of-Thirds & eye-line framing grid (`[G]`).
 2. **`[2]` Studio Coach** — Live preview + real-time **Camera Quality Grade (`A+`–`D`)**, Face Exposure, Backlight detector, Left/Right lighting balance, Laplacian Sharpness, White Balance, live Exposure Histogram, and lighting/framing tips.
 3. **`[3]` Color ASCII** — Retro TrueColor luminance ASCII art camera feed.
 4. **`[4]` Neon Edge** — High-res 2×4 Braille Sobel edge vision.

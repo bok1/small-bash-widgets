@@ -1,15 +1,19 @@
 #!/usr/bin/python3
 """
-cam-tui — Full-Screen TrueColor Terminal Webcam Studio, Framing & Lighting Coach
+cam-tui — Full-Screen TrueColor & Kitty-HD Terminal Webcam Studio + Lighting Coach
 Switchable Live Views:
-  [1] TrueColor HD   — Full-window half-block 24-bit live camera + framing grid
-  [2] Studio Coach   — Live preview + Exposure/Lighting/Backlight/Sharpness metrics & tips
+  [1] TrueColor HD   — Full-window native Kitty HD pixels (or half-block fallback) + framing grid
+  [2] Studio Coach   — Live HD preview + Exposure/Lighting/Backlight/Sharpness metrics & tips
   [3] Color ASCII    — Retro TrueColor luminance ASCII art feed
   [4] Neon Edge      — High-res 2x4 Braille Sobel edge vision
+
+Tip: Run inside `kitty` (or pass `--kitty`) for true full-resolution pixel video!
 """
 
 import argparse
+import base64
 import datetime
+import fcntl
 import glob
 import math
 import os
@@ -17,8 +21,10 @@ import re
 import select
 import shutil
 import signal
+import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import threading
 import time
@@ -27,13 +33,17 @@ import tty
 import numpy as np
 from PIL import Image
 
-CAP_W = 640
-CAP_H = 480
+CAP_W = 1280
+CAP_H = 720
+FALLBACK_W = 640
+FALLBACK_H = 480
 PICTURES_DIR = os.path.expanduser("~/Pictures")
 VIDEOS_DIR = os.path.expanduser("~/Videos")
 
 RST = "\x1b[0m"
 BOLD = "\x1b[1m"
+SYNC_START = "\x1b[?2026h"
+SYNC_END = "\x1b[?2026l"
 
 
 def fg(r, g, b):
@@ -106,13 +116,6 @@ BIG_GRADES = {
     ],
 }
 
-BRAILLE_BITS = (
-    (0x01, 0x08),
-    (0x02, 0x10),
-    (0x04, 0x20),
-    (0x40, 0x80),
-)
-
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
@@ -174,8 +177,28 @@ def make_box(title, right_title, content_lines, width, border_color=C_BORDER):
     return rows
 
 
+def detect_kitty_graphics():
+    term = os.environ.get("TERM", "").lower()
+    prog = os.environ.get("TERM_PROGRAM", "").lower()
+    if os.environ.get("KITTY_WINDOW_ID") or "kitty" in term or prog in ("ghostty", "wezterm"):
+        return True
+    return False
+
+
+def get_term_geometry():
+    """Return (cols, rows, xpixel, ypixel) using TIOCGWINSZ."""
+    try:
+        packed = fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b"\x00" * 8)
+        rows, cols, xp, yp = struct.unpack("HHHH", packed)
+        if cols > 0 and rows > 0:
+            return cols, rows, xp, yp
+    except Exception:
+        pass
+    sz = shutil.get_terminal_size((120, 34))
+    return sz.columns, sz.lines, 0, 0
+
+
 def discover_cameras():
-    """Find available /dev/video* devices and their sysfs names."""
     cams = []
     for dev in sorted(glob.glob("/dev/video*")):
         base = os.path.basename(dev)
@@ -186,15 +209,14 @@ def discover_cameras():
                 name = f.read().strip() or base
         except OSError:
             pass
-        # Typically even-numbered nodes are capture interfaces, odd are metadata; keep all & let user cycle
         cams.append((dev, name))
     return cams or [("/dev/video0", "Webcam")]
 
 
 def analyze_frame(rgb):
     """Compute real-time exposure, lighting balance, backlight, sharpness, color temp, and grade."""
-    # Downsample to 160x120 for blazing-fast analysis (<0.5ms)
-    small = rgb[::4, ::4, :].astype(np.float32)
+    step = max(2, rgb.shape[0] // 120)
+    small = rgb[::step, ::step, :].astype(np.float32)
     r, g, b = small[:, :, 0], small[:, :, 1], small[:, :, 2]
     luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
 
@@ -205,20 +227,17 @@ def analyze_frame(rgb):
     blown_pct = float(np.mean(luma > 242.0) * 100.0)
 
     h, w = luma.shape
-    # Center subject vs outer border (backlight detector)
     center = luma[h // 4 : (3 * h) // 4, w // 4 : (3 * w) // 4]
     center_luma = float(np.mean(center))
     border_mask = np.ones_like(luma, dtype=bool)
     border_mask[h // 4 : (3 * h) // 4, w // 4 : (3 * w) // 4] = False
     border_luma = float(np.mean(luma[border_mask]))
-    backlight_diff = border_luma - center_luma  # positive means background brighter than subject
+    backlight_diff = border_luma - center_luma
 
-    # Left vs Right lighting balance
     left_luma = float(np.mean(luma[:, : w // 2]))
     right_luma = float(np.mean(luma[:, w // 2 :]))
-    lr_bias = right_luma - left_luma  # + = brighter on right, - = brighter on left
+    lr_bias = right_luma - left_luma
 
-    # Sharpness via 2D discrete Laplacian variance on center region
     c_pad = center
     lap = (
         c_pad[:-2, 1:-1] + c_pad[2:, 1:-1] + c_pad[1:-1, :-2] + c_pad[1:-1, 2:]
@@ -226,7 +245,6 @@ def analyze_frame(rgb):
     )
     sharpness = float(np.var(lap))
 
-    # Color warmth (R vs B balance)
     r_mean = float(np.mean(r)) + 1e-3
     b_mean = float(np.mean(b)) + 1e-3
     rb_ratio = r_mean / b_mean
@@ -237,16 +255,13 @@ def analyze_frame(rgb):
     else:
         wb_lbl, wb_col = "Neutral", C_GREEN
 
-    # 24-bin exposure histogram
     hist, _ = np.histogram(luma, bins=24, range=(0, 255))
     hist_norm = hist / max(1.0, float(np.max(hist)))
 
-    # Score (0..100)
     shutter_closed = mean_luma < 8.0 and contrast < 12.0
     if shutter_closed:
         score, grade, gcol = 0, "D", C_RED
     else:
-        # Exposure (0..35)
         if 85 <= center_luma <= 175:
             exp_pts = 35.0
         elif 55 <= center_luma < 85 or 175 < center_luma <= 205:
@@ -254,12 +269,10 @@ def analyze_frame(rgb):
         else:
             exp_pts = 10.0
 
-        # Lighting balance & backlight (0..30)
         bal_pen = max(0.0, (abs(lr_bias) - 18.0) * 0.45)
         back_pen = max(0.0, (backlight_diff - 22.0) * 0.55)
         light_pts = max(0.0, 30.0 - bal_pen - back_pen)
 
-        # Sharpness (0..20)
         if sharpness >= 120.0:
             shp_pts = 20.0
         elif sharpness >= 45.0:
@@ -267,7 +280,6 @@ def analyze_frame(rgb):
         else:
             shp_pts = max(2.0, (sharpness / 45.0) * 12.0)
 
-        # Dynamic range / clipping (0..15)
         clip_pen = max(0.0, (blown_pct - 5.0) * 0.8) + max(0.0, (dark_pct - 25.0) * 0.3)
         dyn_pts = max(0.0, 15.0 - clip_pen)
 
@@ -283,15 +295,13 @@ def analyze_frame(rgb):
         else:
             grade, gcol = "D", C_RED
 
-    # Actionable Camera & Lighting Placement Suggestions
     steps = []
     if shutter_closed:
-        steps.append(("→", C_RED, "Lens:  Very dark — check privacy shutter or room light"))
-        steps.append(("→", C_YELLOW, "Light: Add desk lamp or monitor light in front of face"))
-        steps.append(("→", C_CYAN, "Frame: Put eyes on the top 1/3 line ([G] grid)"))
+        steps.append(("→", C_RED, "Lens:  Very dark — check shutter/light"))
+        steps.append(("→", C_YELLOW, "Light: Add desk light in front of face"))
+        steps.append(("→", C_CYAN, "Frame: Put eyes on top 1/3 line ([G])"))
         headline, hcol = "Dark / Blocked!", C_RED
     else:
-        # 1. Exposure / Backlight
         if backlight_diff > 28.0:
             steps.append(("→", C_ORANGE, f"Light: Backlit (+{backlight_diff:.0f}) — face light"))
             light_ok = False
@@ -305,7 +315,6 @@ def analyze_frame(rgb):
             steps.append(("✓", C_GREEN, f"Light: Even ({center_luma:.0f}/255, {wb_lbl})"))
             light_ok = True
 
-        # 2. Left/Right balance
         if abs(lr_bias) > 26.0:
             side = "right" if lr_bias > 0 else "left"
             steps.append(("→", C_YELLOW, f"Angle: Bright on {side} — turn slightly"))
@@ -314,7 +323,6 @@ def analyze_frame(rgb):
             steps.append(("✓", C_GREEN, "Angle: Balanced L/R face lighting"))
             bal_ok = True
 
-        # 3. Sharpness / Framing
         if sharpness < 35.0:
             steps.append(("→", C_YELLOW, f"Focus: Soft ({sharpness:.0f}) — wipe lens"))
             shp_ok = False
@@ -353,24 +361,25 @@ def analyze_frame(rgb):
 
 
 class CameraCapture:
-    def __init__(self, device="/dev/video0"):
+    def __init__(self, device="/dev/video0", prefer_hd=True):
         self.device = device
+        self.prefer_hd = prefer_hd
         self.lock = threading.Lock()
         self.running = False
         self.proc = None
         self.thread = None
 
+        self.cap_w = CAP_W if prefer_hd else FALLBACK_W
+        self.cap_h = CAP_H if prefer_hd else FALLBACK_H
         self.latest_frame = None
         self.metrics = None
         self.fps = 0.0
         self.error = None
 
-        # MP4 Video Recorder
         self.rec_proc = None
         self.rec_active = False
         self.rec_path = None
         self.rec_start = 0.0
-        self.rec_frames = 0
 
     def start(self):
         self.running = True
@@ -419,7 +428,7 @@ class CameraCapture:
             cmd = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
                 "-f", "rawvideo", "-pix_fmt", "rgb24",
-                "-s", f"{CAP_W}x{CAP_H}", "-r", "20", "-i", "-",
+                "-s", f"{self.cap_w}x{self.cap_h}", "-r", "24", "-i", "-",
                 "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
                 path,
             ]
@@ -427,7 +436,6 @@ class CameraCapture:
                 self.rec_proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 self.rec_path = path
                 self.rec_start = time.monotonic()
-                self.rec_frames = 0
                 self.rec_active = True
                 return path
             except Exception:
@@ -462,33 +470,45 @@ class CameraCapture:
                 "frame": self.latest_frame,
                 "metrics": self.metrics,
                 "fps": self.fps,
+                "cap_w": self.cap_w,
+                "cap_h": self.cap_h,
                 "error": self.error,
                 "rec_active": self.rec_active,
                 "rec_dur": (now - self.rec_start) if self.rec_active else 0.0,
                 "rec_path": self.rec_path,
             }
 
-    def _open_ffmpeg(self, fmt):
+    def _open_ffmpeg(self, fmt, w, h):
         cmd = [
             "ffmpeg", "-hide_banner", "-loglevel", "error",
             "-f", "v4l2", "-input_format", fmt,
-            "-video_size", f"{CAP_W}x{CAP_H}",
+            "-video_size", f"{w}x{h}",
             "-i", self.device,
             "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
         ]
         return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
 
     def _run(self):
-        frame_bytes = CAP_W * CAP_H * 3
-        for fmt in ("mjpeg", "yuyv422"):
+        attempts = (
+            [("mjpeg", CAP_W, CAP_H), ("mjpeg", FALLBACK_W, FALLBACK_H), ("yuyv422", FALLBACK_W, FALLBACK_H)]
+            if self.prefer_hd
+            else [("mjpeg", FALLBACK_W, FALLBACK_H), ("yuyv422", FALLBACK_W, FALLBACK_H)]
+        )
+
+        for fmt, w, h in attempts:
             if not self.running:
                 return
+            frame_bytes = w * h * 3
             try:
-                self.proc = self._open_ffmpeg(fmt)
+                self.proc = self._open_ffmpeg(fmt, w, h)
             except Exception as e:
                 with self.lock:
                     self.error = str(e)
                 return
+
+            with self.lock:
+                self.cap_w = w
+                self.cap_h = h
 
             got_any = False
             t_last = time.monotonic()
@@ -505,7 +525,7 @@ class CameraCapture:
                     break
 
                 got_any = True
-                arr = np.frombuffer(buf, dtype=np.uint8).reshape(CAP_H, CAP_W, 3).copy()
+                arr = np.frombuffer(buf, dtype=np.uint8).reshape(h, w, 3).copy()
                 now = time.monotonic()
                 dt = max(1e-3, now - t_last)
                 t_last = now
@@ -524,7 +544,6 @@ class CameraCapture:
                 if rp and rp.stdin:
                     try:
                         rp.stdin.write(buf)
-                        self.rec_frames += 1
                     except Exception:
                         pass
 
@@ -541,7 +560,100 @@ class CameraCapture:
                 self.error = err_txt or f"Unable to open {self.device}"
 
 
-# --- Video Renderers ---
+# --- Kitty Graphics Protocol Engine ---
+
+KITTY_DELETE_SEQ = "\x1b_Ga=d,d=i,i=1,q=2;\x1b\\"
+
+
+def draw_grid_on_rgb(rgb):
+    """Draw crisp pixel-level Rule-of-Thirds & emerald Eye-Line framing overlay."""
+    out = rgb.copy()
+    h, w, _ = out.shape
+    t = max(1, h // 260)  # 1-2px crisp lines
+    y1 = h // 3
+    y2 = (2 * h) // 3
+    x1 = w // 3
+    x2 = (2 * w) // 3
+
+    # Emerald eye-line (top 1/3)
+    sl = out[max(0, y1 - t) : min(h, y1 + t), :, :]
+    sl[:, :, 0] = (sl[:, :, 0].astype(np.uint16) * 45 // 100 + 25).astype(np.uint8)
+    sl[:, :, 1] = np.minimum(255, sl[:, :, 1].astype(np.uint16) * 45 // 100 + 135).astype(np.uint8)
+    sl[:, :, 2] = (sl[:, :, 2].astype(np.uint16) * 45 // 100 + 50).astype(np.uint8)
+
+    # Subtle lower 1/3 + vertical thirds
+    for s in (
+        out[max(0, y2 - t) : min(h, y2 + t), :, :],
+        out[:, max(0, x1 - t) : min(w, x1 + t), :],
+        out[:, max(0, x2 - t) : min(w, x2 + t), :],
+    ):
+        s[:] = np.minimum(255, s.astype(np.uint16) * 65 // 100 + 70).astype(np.uint8)
+    return out
+
+
+def build_kitty_image_seq(rgb, top_row_1b, left_col_1b, box_cols, box_rows, cell_w, cell_h, show_grid, temp_tracker):
+    """Prepare native-res RGB frame in /tmp and return Kitty Graphics Protocol placement sequence."""
+    if rgb is None or box_cols < 4 or box_rows < 2:
+        return ""
+
+    src_h, src_w = rgb.shape[0], rgb.shape[1]
+    box_px_w = box_cols * cell_w
+    box_px_h = box_rows * cell_h
+    src_ar = src_w / float(src_h)
+    box_ar = box_px_w / float(max(1.0, box_px_h))
+
+    if box_ar > src_ar:
+        target_px_h = int(box_px_h)
+        target_px_w = int(round(target_px_h * src_ar))
+    else:
+        target_px_w = int(box_px_w)
+        target_px_h = int(round(target_px_w / src_ar))
+
+    # Clamp to source resolution (no upscaling waste)
+    img_w = max(32, min(src_w, target_px_w))
+    img_h = max(24, min(src_h, target_px_h))
+
+    if img_w != src_w or img_h != src_h:
+        out_arr = np.asarray(Image.fromarray(rgb).resize((img_w, img_h), Image.Resampling.BILINEAR), dtype=np.uint8)
+    else:
+        out_arr = rgb
+
+    if show_grid:
+        out_arr = draw_grid_on_rgb(out_arr)
+
+    # Compute centered cell placement inside the viewport box
+    place_cols = max(2, min(box_cols, int(round(target_px_w / max(1.0, cell_w)))))
+    place_rows = max(1, min(box_rows, int(round(target_px_h / max(1.0, cell_h)))))
+    off_c = max(0, (box_cols - place_cols) // 2)
+    off_r = max(0, (box_rows - place_rows) // 2)
+
+    # Write raw RGB24 to Kitty-approved temp file (Kitty unlinks it automatically on t=t)
+    fd, tmp_path = tempfile.mkstemp(prefix="tty-graphics-protocol-cam-", dir="/tmp")
+    try:
+        os.write(fd, out_arr.tobytes())
+    finally:
+        os.close(fd)
+
+    # Keep small ring of recent paths to clean up any unread file on exit
+    temp_tracker.append(tmp_path)
+    if len(temp_tracker) > 6:
+        old = temp_tracker.pop(0)
+        if os.path.exists(old):
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+
+    b64_path = base64.b64encode(tmp_path.encode("utf-8")).decode("ascii")
+    r_pos = top_row_1b + off_r
+    c_pos = left_col_1b + off_c
+    return (
+        f"\x1b[{r_pos};{c_pos}H"
+        f"\x1b_Ga=T,f=24,t=t,s={img_w},v={img_h},c={place_cols},r={place_rows},i=1,p=1,C=1,q=2;{b64_path}\x1b\\"
+    )
+
+
+# --- Video Renderers (Fallback / ASCII / Edge) ---
 
 def prepare_frame(rgb, mirror=True, boost=1.0):
     img = rgb[:, ::-1, :] if mirror else rgb
@@ -550,8 +662,7 @@ def prepare_frame(rgb, mirror=True, boost=1.0):
     return img
 
 
-def fit_aspect(target_px_w, target_px_h, src_w=CAP_W, src_h=CAP_H):
-    """Fit 4:3 (or src) aspect ratio cleanly into target pixel box."""
+def fit_aspect(target_px_w, target_px_h, src_w, src_h):
     src_ar = src_w / float(src_h)
     box_ar = target_px_w / float(max(1, target_px_h))
     if box_ar > src_ar:
@@ -560,13 +671,11 @@ def fit_aspect(target_px_w, target_px_h, src_w=CAP_W, src_h=CAP_H):
     else:
         out_w = max(2, target_px_w)
         out_h = max(2, int(round(out_w / src_ar)))
-    # Ensure even height for half-block pairs
     out_h = max(2, (out_h // 2) * 2)
     return out_w, out_h
 
 
 def render_halfblock_video(rgb, box_w, box_h, show_grid=False):
-    """Render live RGB array as ultra-crisp 24-bit TrueColor half-block pixels ('▀')."""
     if rgb is None:
         msg = pad_vis(f"{C_SUB}Opening webcam...{RST}", box_w, "center")
         return [msg if i == box_h // 2 else (" " * box_w) for i in range(box_h)]
@@ -575,26 +684,13 @@ def render_halfblock_video(rgb, box_w, box_h, show_grid=False):
     resized = np.asarray(Image.fromarray(rgb).resize((px_w, px_h), Image.Resampling.BILINEAR), dtype=np.uint8)
 
     if show_grid:
-        resized = resized.copy()
-        # Subtle Rule-of-Thirds lines + highlighted eye-line (top 1/3)
-        y1 = px_h // 3
-        y2 = (2 * px_h) // 3
-        x1 = px_w // 3
-        x2 = (2 * px_w) // 3
-        # Eye-line in soft emerald green
-        resized[y1, :, 0] = (resized[y1, :, 0].astype(np.uint16) // 2 + 40).astype(np.uint8)
-        resized[y1, :, 1] = np.minimum(255, resized[y1, :, 1].astype(np.uint16) // 2 + 125).astype(np.uint8)
-        resized[y1, :, 2] = (resized[y1, :, 2].astype(np.uint16) // 2 + 55).astype(np.uint8)
-        # Other thirds in subtle cyan-white
-        for arr_slice in (resized[y2, :], resized[:, x1], resized[:, x2]):
-            arr_slice[:] = np.minimum(255, arr_slice.astype(np.uint16) // 2 + 75).astype(np.uint8)
+        resized = draw_grid_on_rgb(resized)
 
     char_h = px_h // 2
     pad_top = max(0, (box_h - char_h) // 2)
     pad_left = max(0, (box_w - px_w) // 2)
     pad_right = max(0, box_w - px_w - pad_left)
-    lpad = " " * pad_left
-    rpad = " " * pad_right
+    lpad, rpad = " " * pad_left, " " * pad_right
 
     lines = [" " * box_w for _ in range(pad_top)]
     for r in range(char_h):
@@ -620,11 +716,9 @@ def render_halfblock_video(rgb, box_w, box_h, show_grid=False):
 
 
 def render_ascii_video(rgb, box_w, box_h):
-    """Retro TrueColor luminance-mapped ASCII art video."""
     if rgb is None:
         return [pad_vis(f"{C_SUB}Opening webcam...{RST}", box_w, "center") if i == box_h // 2 else (" " * box_w) for i in range(box_h)]
 
-    # Terminal chars are ~1:2 aspect, so multiply width by 2 when fitting
     px_w, px_h = fit_aspect(box_w, box_h * 2, rgb.shape[1], rgb.shape[0])
     ch_h = max(1, px_h // 2)
     resized = np.asarray(Image.fromarray(rgb).resize((px_w, ch_h), Image.Resampling.BILINEAR), dtype=np.uint8)
@@ -657,7 +751,6 @@ def render_ascii_video(rgb, box_w, box_h):
 
 
 def render_neon_edge_video(rgb, box_w, box_h):
-    """High-res 2x4 Unicode Braille Sobel edge detector in glowing neon cyan/emerald."""
     if rgb is None:
         return [pad_vis(f"{C_SUB}Opening webcam...{RST}", box_w, "center") if i == box_h // 2 else (" " * box_w) for i in range(box_h)]
 
@@ -666,7 +759,6 @@ def render_neon_edge_video(rgb, box_w, box_h):
     ph = max(8, (ph // 4) * 4)
     gray = np.asarray(Image.fromarray(rgb).convert("L").resize((pw, ph), Image.Resampling.BILINEAR), dtype=np.float32)
 
-    # Fast Sobel gradient magnitude
     gx = np.abs(gray[:, 2:] - gray[:, :-2])
     gy = np.abs(gray[2:, :] - gray[:-2, :])
     mag = np.zeros_like(gray)
@@ -699,10 +791,8 @@ def render_neon_edge_video(rgb, box_w, box_h):
 
             if bits:
                 inten = float(np.max(mag[y0 : y0 + 4, x0 : x0 + 2]))
-                if inten > thresh * 2.2:
-                    parts.append(f"{C_GREEN}{chr(0x2800 + bits)}")
-                else:
-                    parts.append(f"{C_CYAN}{chr(0x2800 + bits)}")
+                col = C_GREEN if inten > thresh * 2.2 else C_CYAN
+                parts.append(f"{col}{chr(0x2800 + bits)}")
             else:
                 parts.append(" ")
         parts.append(RST + rpad)
@@ -724,7 +814,7 @@ def render_camera_sidebar(met, width, height):
         lines = [pad_vis(f"{C_SUB}Analyzing camera...{RST}", inner_w, "center")]
         while len(lines) < inner_h:
             lines.append("")
-        return make_box(f"{C_TITLE}CAMERA QUALITY{RST}", f"{C_MUTED}--{RST}", lines, width)
+        return make_box(f"{C_TITLE}CAMERA COACH{RST}", f"{C_MUTED}--{RST}", lines, width)
 
     grade = met["grade"]
     gcol = met["grade_color"]
@@ -763,7 +853,6 @@ def render_camera_sidebar(met, width, height):
     cc = C_GREEN if met["blown_pct"] < 8 and met["dark_pct"] < 35 else C_YELLOW
     lines.append(mrow("Dark / Blown", clip_txt, cc))
 
-    # Mini Exposure Histogram (3 rows)
     if inner_h - len(lines) >= 8:
         lines.append(f" {C_BORDER}{'─' * max(2, inner_w - 2)}{RST}")
         lines.append(f" {C_SUB}EXPOSURE HISTOGRAM (Dark → Bright){RST}")
@@ -775,12 +864,7 @@ def render_camera_sidebar(met, width, height):
             row_s = [" "]
             for c in range(bar_cols):
                 v = h_vals[c] * hist_h - r
-                if c < bar_cols * 0.22:
-                    col = C_CYAN
-                elif c < bar_cols * 0.78:
-                    col = C_GREEN
-                else:
-                    col = C_ORANGE
+                col = C_CYAN if c < bar_cols * 0.22 else (C_GREEN if c < bar_cols * 0.78 else C_ORANGE)
                 if v >= 1.0:
                     row_s.append(f"{col}█{RST}")
                 elif v > 0.0:
@@ -789,7 +873,6 @@ def render_camera_sidebar(met, width, height):
                     row_s.append(" ")
             lines.append("".join(row_s))
 
-    # Placement & Lighting Prescription
     if inner_h - len(lines) >= 5:
         lines.append(f" {C_BORDER}{'─' * max(2, inner_w - 2)}{RST}")
         lines.append(f" {met['headline_col']}{BOLD}◆ {met['headline']}{RST}")
@@ -803,12 +886,15 @@ def render_camera_sidebar(met, width, height):
     return make_box(f"{C_TITLE}CAMERA COACH{RST}", f"{gcol}{BOLD}{grade}{RST}", lines, width)
 
 
-def render_frame(snap, state, cols, rows):
+def render_frame(snap, state, cols, rows, xpixel, ypixel, temp_tracker):
     cols = max(76, cols)
     rows = max(22, rows)
+    cell_w = (xpixel / cols) if xpixel > 0 else 9.0
+    cell_h = (ypixel / rows) if ypixel > 0 else 18.0
+    use_kitty = state["kitty_gfx"] and state["view"] in ("1", "2") and not snap["error"]
 
     tabs = [
-        ("1", "TrueColor HD"),
+        ("1", "HD Video" if state["kitty_gfx"] else "TrueColor"),
         ("2", "Studio Coach"),
         ("3", "Color ASCII"),
         ("4", "Neon Edge"),
@@ -822,6 +908,10 @@ def render_frame(snap, state, cols, rows):
     tab_bar = " ".join(tab_parts)
 
     flags = []
+    if state["kitty_gfx"]:
+        flags.append(f"{bg(34, 96, 56)}{C_WHITE}{BOLD} KITTY HD {RST}")
+    else:
+        flags.append(f"{C_MUTED}(--kitty=HD){RST}")
     if state["mirror"]:
         flags.append(f"{C_CYAN}MIRROR{RST}")
     if state["grid"]:
@@ -839,28 +929,60 @@ def render_frame(snap, state, cols, rows):
     body_h = max(12, rows - 2)
     raw = snap["frame"]
     img = prepare_frame(raw, mirror=state["mirror"], boost=state["boost"]) if raw is not None else None
+    res_tag = f"{snap['cap_w']}x{snap['cap_h']}"
 
     v = state["view"]
     cam_title = f"{C_TITLE}{state['cam_name']}{RST} {C_MUTED}({state['cam_dev']}){RST}"
+    kitty_seq = ""
+
     if snap["error"]:
         err_lines = [pad_vis(f"{C_RED}{BOLD}Camera Error: {snap['error']}{RST}", cols - 2, "center") if i == (body_h - 2) // 2 else "" for i in range(body_h - 2)]
         body = make_box(cam_title, f"{C_RED}ERROR{RST}", err_lines, cols)
+        if state["kitty_gfx"]:
+            kitty_seq = KITTY_DELETE_SEQ
     elif v == "2":
         right_w = max(32, min(42, (cols * 36) // 100))
         left_w = cols - right_w - 1
-        vid_lines = render_halfblock_video(img, left_w - 2, body_h - 2, show_grid=state["grid"])
-        left_box = make_box(cam_title, f"{C_GREEN}Eye-Line: Top 1/3{RST}" if state["grid"] else f"{C_MUTED}{CAP_W}x{CAP_H}{RST}", vid_lines, left_w)
+        if use_kitty:
+            blank_h = body_h - 2
+            vid_lines = (
+                [pad_vis(f"{C_SUB}Opening HD webcam...{RST}", left_w - 2, "center") if i == blank_h // 2 else "" for i in range(blank_h)]
+                if img is None
+                else ["" for _ in range(blank_h)]
+            )
+            if img is not None:
+                # Row 1 = nav_row, Row 2 = box top border, Row 3 = first inner row! Col 1 = left border, Col 2 = first inner col!
+                kitty_seq = build_kitty_image_seq(img, 3, 2, left_w - 2, blank_h, cell_w, cell_h, state["grid"], temp_tracker)
+        else:
+            vid_lines = render_halfblock_video(img, left_w - 2, body_h - 2, show_grid=state["grid"])
+        rt_lbl = f"{C_GREEN}HD {res_tag} • Eye-Line{RST}" if (use_kitty and state["grid"]) else (f"{C_GREEN}HD {res_tag}{RST}" if use_kitty else f"{C_MUTED}{res_tag}{RST}")
+        left_box = make_box(cam_title, rt_lbl, vid_lines, left_w)
         right_box = render_camera_sidebar(snap["metrics"], right_w, body_h)
         body = [f"{left_box[i]} {right_box[i]}" for i in range(body_h)]
     elif v == "3":
+        if state["kitty_gfx"]:
+            kitty_seq = KITTY_DELETE_SEQ
         vid_lines = render_ascii_video(img, cols - 2, body_h - 2)
         body = make_box(cam_title, f"{C_CYAN}TrueColor ASCII{RST}", vid_lines, cols)
     elif v == "4":
+        if state["kitty_gfx"]:
+            kitty_seq = KITTY_DELETE_SEQ
         vid_lines = render_neon_edge_video(img, cols - 2, body_h - 2)
         body = make_box(cam_title, f"{C_GREEN}Sobel Braille Vision{RST}", vid_lines, cols)
     else:
-        vid_lines = render_halfblock_video(img, cols - 2, body_h - 2, show_grid=state["grid"])
-        body = make_box(cam_title, f"{C_GREEN}Rule of Thirds{RST}" if state["grid"] else f"{C_MUTED}{CAP_W}x{CAP_H}{RST}", vid_lines, cols)
+        if use_kitty:
+            blank_h = body_h - 2
+            vid_lines = (
+                [pad_vis(f"{C_SUB}Opening HD webcam...{RST}", cols - 2, "center") if i == blank_h // 2 else "" for i in range(blank_h)]
+                if img is None
+                else ["" for _ in range(blank_h)]
+            )
+            if img is not None:
+                kitty_seq = build_kitty_image_seq(img, 3, 2, cols - 2, blank_h, cell_w, cell_h, state["grid"], temp_tracker)
+        else:
+            vid_lines = render_halfblock_video(img, cols - 2, body_h - 2, show_grid=state["grid"])
+        rt_lbl = f"{C_GREEN}KITTY HD {res_tag}{RST}" if use_kitty else f"{C_MUTED}{res_tag}{RST}"
+        body = make_box(cam_title, rt_lbl, vid_lines, cols)
 
     keys = (
         f" {C_CYAN}[1-4]{C_SUB} Views  "
@@ -880,19 +1002,44 @@ def render_frame(snap, state, cols, rows):
         footer = keys
 
     all_rows = ([nav_row] + body + [pad_vis(footer, cols)])[:rows]
-    return "\x1b[H" + "\r\n".join(r + "\x1b[K" for r in all_rows)
+    text_part = "\x1b[H" + "\r\n".join(r + "\x1b[K" for r in all_rows)
+    if state["kitty_gfx"]:
+        return SYNC_START + text_part + kitty_seq + SYNC_END
+    return text_part
 
 
 def main():
-    parser = argparse.ArgumentParser(description="cam-tui — Full-Screen TrueColor Terminal Webcam Studio")
+    parser = argparse.ArgumentParser(description="cam-tui — Full-Screen TrueColor & Kitty-HD Webcam Studio")
     parser.add_argument("--view", choices=("1", "2", "3", "4"), default="2", help="Initial view (default: 2 Studio Coach)")
     parser.add_argument("--device", default=None, help="V4L2 device path (e.g. /dev/video0)")
+    parser.add_argument("--kitty", action="store_true", help="Launch inside a Kitty terminal window for true HD pixel video")
+    parser.add_argument("--no-kitty-gfx", action="store_true", help="Force Unicode half-block rendering even inside Kitty")
     args = parser.parse_args()
 
+    if args.kitty and not detect_kitty_graphics():
+        kitty_bin = shutil.which("kitty")
+        if not kitty_bin:
+            print("kitty is not installed (install via: sudo apt install kitty)", file=sys.stderr)
+            sys.exit(1)
+        cmd = [
+            kitty_bin,
+            "--title", "cam-tui HD",
+            "--override", "initial_window_width=136c",
+            "--override", "initial_window_height=38c",
+            "--override", "remember_window_size=no",
+            os.path.realpath(__file__),
+            "--view", args.view,
+        ]
+        if args.device:
+            cmd.extend(["--device", args.device])
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return
+
     if not sys.stdin.isatty() or not sys.stdout.isatty():
-        print("cam-tui requires an interactive terminal (TTY).", file=sys.stderr)
+        print("cam-tui requires an interactive terminal (TTY). Try 'cam-tui --kitty' to open in Kitty.", file=sys.stderr)
         sys.exit(1)
 
+    kitty_gfx = detect_kitty_graphics() and not args.no_kitty_gfx
     cams = discover_cameras()
     cam_idx = 0
     if args.device:
@@ -906,6 +1053,7 @@ def main():
     dev, name = cams[cam_idx]
     state = {
         "view": args.view,
+        "kitty_gfx": kitty_gfx,
         "cam_dev": dev,
         "cam_name": name,
         "mirror": True,
@@ -915,13 +1063,14 @@ def main():
         "status_until": 0.0,
     }
 
-    cap = CameraCapture(dev)
+    cap = CameraCapture(dev, prefer_hd=True)
     cap.start()
 
     def flash(msg, secs=2.5):
         state["status_msg"] = msg
         state["status_until"] = time.monotonic() + secs
 
+    temp_tracker = []
     fd = sys.stdin.fileno()
     old_term = termios.tcgetattr(fd)
     stop_flag = [False]
@@ -941,7 +1090,7 @@ def main():
             if state["status_msg"] and now > state["status_until"]:
                 state["status_msg"] = ""
 
-            rlist, _, _ = select.select([fd], [], [], 0.05)
+            rlist, _, _ = select.select([fd], [], [], 0.035)
             if rlist:
                 ch = os.read(fd, 8)
                 if ch in (b"q", b"Q", b"\x03", b"\x1b"):
@@ -968,7 +1117,7 @@ def main():
                         out_p = os.path.join(PICTURES_DIR, f"cam_{ts}.png")
                         save_arr = prepare_frame(snap_now["frame"], mirror=state["mirror"], boost=1.0)
                         Image.fromarray(save_arr).save(out_p)
-                        flash(f"{C_GREEN}{BOLD}Saved {os.path.basename(out_p)}{RST}", 3.0)
+                        flash(f"{C_GREEN}{BOLD}Saved HD {os.path.basename(out_p)}{RST}", 3.0)
                 elif ch in (b"v", b"V"):
                     if cap.rec_active:
                         path, dur = cap.stop_video_recording()
@@ -977,7 +1126,7 @@ def main():
                     else:
                         p = cap.start_video_recording()
                         if p:
-                            flash(f"{C_RED}{BOLD}Recording → {os.path.basename(p)}{RST}", 2.0)
+                            flash(f"{C_RED}{BOLD}Recording HD → {os.path.basename(p)}{RST}", 2.0)
                 elif ch in (b"c", b"C") and len(cams) > 1:
                     cam_idx = (cam_idx + 1) % len(cams)
                     ndev, nname = cams[cam_idx]
@@ -986,14 +1135,21 @@ def main():
                     cap.switch_device(ndev)
                     flash(f"{C_CYAN}Switched → {ndev}{RST}", 2.0)
 
-            tsize = shutil.get_terminal_size((110, 32))
+            cols, rows, xp, yp = get_term_geometry()
             snap = cap.get_snapshot()
-            frame_str = render_frame(snap, state, tsize.columns, tsize.lines)
+            frame_str = render_frame(snap, state, cols, rows, xp, yp, temp_tracker)
             os.write(sys.stdout.fileno(), frame_str.encode("utf-8", errors="replace"))
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_term)
-        os.write(sys.stdout.fileno(), b"\x1b[?25h\x1b[?1049l")
+        cleanup = (KITTY_DELETE_SEQ if kitty_gfx else "") + "\x1b[?25h\x1b[?1049l"
+        os.write(sys.stdout.fileno(), cleanup.encode("ascii"))
         cap.stop()
+        for p in temp_tracker:
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
 
 
 if __name__ == "__main__":
