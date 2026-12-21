@@ -68,6 +68,46 @@ BLOCKS = " ▁▂▃▄▅▆▇█"
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 NUM_RE = re.compile(r"(\d+)")
 IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+VID_EXTS = (".mp4", ".mkv", ".mov", ".webm")
+
+
+def detect_video_players():
+    """Return installed video players in preferred order (mpv first, then ffplay/celluloid/vlc)."""
+    players = []
+    for name in ("mpv", "celluloid", "vlc", "ffplay"):
+        path = shutil.which(name)
+        if path:
+            players.append((name, path))
+    return players
+
+
+def launch_video_player(player_name, player_path, video_path, loop=True):
+    """Launch video playback cleanly in a separate window (100% read-only on project)."""
+    if player_name == "mpv":
+        cmd = [player_path, "--osc=yes", "--keep-open=yes", "--force-window=yes"]
+        if loop:
+            cmd.append("--loop-file=inf")
+        cmd.append(video_path)
+    elif player_name == "ffplay":
+        cmd = [player_path, "-window_title", f"render-tui • {os.path.basename(video_path)}", "-loglevel", "quiet"]
+        if loop:
+            cmd += ["-loop", "0"]
+        else:
+            cmd.append("-autoexit")
+        cmd.append(video_path)
+    elif player_name == "celluloid":
+        cmd = [player_path, "--mpv-osc=yes"]
+        if loop:
+            cmd.append("--mpv-loop-file=inf")
+        cmd.append(video_path)
+    elif player_name == "vlc":
+        cmd = [player_path, "--play-and-exit"]
+        if loop:
+            cmd = [player_path, "--loop"]
+        cmd.append(video_path)
+    else:
+        cmd = [player_path, video_path]
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
 def vis_len(s):
@@ -195,6 +235,8 @@ class SystemAndRenderMonitor:
         self.sec_per_frame = None
         self.film_meta = None     # parsed film/*.toml if found
         self.scenes_progress = [] # list of dicts(nr, name, done, total, active)
+        self.videos = []          # list of dicts(path, rel, size_mb, mtime, dur, res, fps)
+        self._vid_meta_cache = {} # (path, mtime) -> (dur, res, fps)
         self.log_tail = []
         self.log_name = ""
 
@@ -312,11 +354,12 @@ class SystemAndRenderMonitor:
         if not os.path.isdir(search_root):
             search_root = self.root_dir
 
-        # Find newest completed image file (skip .git, .venv, __pycache__)
+        # Find newest completed image file, rendered videos, and latest log (skip .git, .venv, __pycache__)
         newest_img = None
         newest_mtime = -1.0
         newest_log = None
         newest_log_mtime = -1.0
+        found_vids = []
 
         for dirpath, dirnames, filenames in os.walk(search_root):
             dirnames[:] = [d for d in dirnames if d not in (".git", ".venv", "__pycache__", "node_modules")]
@@ -333,10 +376,59 @@ class SystemAndRenderMonitor:
                         if st.st_mtime > newest_mtime:
                             newest_mtime = st.st_mtime
                             newest_img = full
+                elif low.endswith(VID_EXTS):
+                    if (now - st.st_mtime) >= 0.35 and st.st_size > 1024:
+                        found_vids.append((full, st.st_mtime, st.st_size))
                 elif low.endswith(".log"):
                     if st.st_mtime > newest_log_mtime:
                         newest_log_mtime = st.st_mtime
                         newest_log = full
+
+        # Sort discovered videos newest-first and cache lightweight ffprobe metadata
+        found_vids.sort(key=lambda x: x[1], reverse=True)
+        videos = []
+        ffprobe_bin = shutil.which("ffprobe")
+        for vp, vmtime, vsize in found_vids[:60]:
+            ck = (vp, vmtime)
+            if ck not in self._vid_meta_cache:
+                dur, res, fps_txt = None, "", ""
+                if ffprobe_bin:
+                    try:
+                        out = subprocess.check_output(
+                            [
+                                ffprobe_bin, "-v", "error", "-select_streams", "v:0",
+                                "-show_entries", "stream=width,height,r_frame_rate,duration",
+                                "-of", "csv=p=0", vp,
+                            ],
+                            text=True, stderr=subprocess.DEVNULL, timeout=1.5,
+                        ).strip().splitlines()
+                        if out:
+                            ps = out[0].split(",")
+                            if len(ps) >= 2 and ps[0].isdigit() and ps[1].isdigit():
+                                res = f"{ps[0]}×{ps[1]}"
+                            if len(ps) >= 3 and "/" in ps[2]:
+                                num, den = ps[2].split("/", 1)
+                                if float(den) > 0:
+                                    fps_txt = f"{float(num)/float(den):.0f}fps"
+                            if len(ps) >= 4:
+                                try:
+                                    dur = float(ps[3])
+                                except ValueError:
+                                    pass
+                    except Exception:
+                        pass
+                self._vid_meta_cache[ck] = (dur, res, fps_txt)
+            dur, res, fps_txt = self._vid_meta_cache[ck]
+            videos.append({
+                "path": vp,
+                "name": os.path.basename(vp),
+                "rel": os.path.relpath(vp, self.root_dir),
+                "size_mb": vsize / (1024.0 * 1024.0),
+                "mtime": vmtime,
+                "dur": dur,
+                "res": res,
+                "fps": fps_txt,
+            })
 
         active_dir = os.path.dirname(newest_img) if newest_img else None
         frames = []
@@ -477,6 +569,7 @@ class SystemAndRenderMonitor:
             self.sec_per_frame = sec_per_frame
             self.film_meta = film_meta
             self.scenes_progress = scenes_prog
+            self.videos = videos
             self.log_tail = log_tail
             self.log_name = log_name
 
@@ -509,6 +602,7 @@ class SystemAndRenderMonitor:
                 "sec_per_frame": self.sec_per_frame,
                 "film_meta": dict(self.film_meta) if self.film_meta else None,
                 "scenes_progress": [dict(s) for s in self.scenes_progress],
+                "videos": [dict(v) for v in self.videos],
                 "log_tail": list(self.log_tail),
                 "log_name": self.log_name,
             }
@@ -528,7 +622,40 @@ class FrameImageCache:
         self.thumb_cache = collections.OrderedDict()  # (path, mtime, tw, th) -> PIL.Image
         self.sb_key = None
         self.sb_arr = None
+        self.poster_cache = {}  # (video_path, mtime) -> temp_png_path
         self._font_cache = {}
+
+    def get_video_poster(self, video_path, dur=None):
+        """Extract & cache a single preview frame in /tmp (100% read-only on project)."""
+        if not video_path or not os.path.exists(video_path):
+            return None
+        try:
+            mtime = os.path.getmtime(video_path)
+        except OSError:
+            return None
+        ck = (video_path, mtime)
+        if ck in self.poster_cache:
+            return self.poster_cache[ck]
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            self.poster_cache[ck] = None
+            return None
+        seek = max(0.2, min(4.0, (dur * 0.35) if dur else 1.5))
+        fd, out_png = tempfile.mkstemp(prefix="render_tui_vid_", suffix=".png")
+        os.close(fd)
+        self.temp_tracker.append(out_png)
+        try:
+            subprocess.run(
+                [ffmpeg_bin, "-v", "error", "-y", "-ss", f"{seek:.2f}", "-i", video_path, "-frames:v", "1", out_png],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3.0, check=False,
+            )
+            if os.path.exists(out_png) and os.path.getsize(out_png) > 512:
+                self.poster_cache[ck] = out_png
+                return out_png
+        except Exception:
+            pass
+        self.poster_cache[ck] = None
+        return None
 
     def _get_font(self, size):
         size = max(10, int(size))
@@ -1089,7 +1216,9 @@ def render_frame(snap, state, cache, cols, rows, xpixel, ypixel):
         cur_path = None
 
     # Top Navigation Bar (1 row)
-    tabs = [("1", "Cockpit"), ("2", "Full HD Frame"), ("3", "Storyboard")]
+    n_vids = len(snap.get("videos", []))
+    vid_tab = f"Videos({n_vids})" if n_vids else "Videos"
+    tabs = [("1", "Cockpit"), ("2", "Full HD Frame"), ("3", "Storyboard"), ("4", vid_tab)]
     tab_str = " ".join(
         f"{bg(38, 92, 168)}{C_WHITE}{BOLD} {k}:{n} {RST}" if state["view"] == k else f"{bg(30, 36, 48)}{C_SUB} {k}:{n} {RST}"
         for k, n in tabs
@@ -1162,11 +1291,107 @@ def render_frame(snap, state, cache, cols, rows, xpixel, ypixel):
             cols,
         )
         keys = (
-            f" {C_CYAN}[1-3]{C_SUB} Views  "
+            f" {C_CYAN}[1-4]{C_SUB} Views  "
             f"{C_CYAN}[←/→/↑/↓]{C_SUB} Select Tile  "
             f"{C_CYAN}[Enter]{C_SUB} Inspect HD  "
             f"{C_CYAN}[M]{C_SUB} Timeline/All-Scenes  "
             f"{C_CYAN}[G]{C_SUB} 3×3/4×3  "
+            f"{C_CYAN}[P]{C_SUB} Play Video  "
+            f"{C_CYAN}[Q]{C_SUB} Quit{RST}"
+        )
+    elif state["view"] == "4":
+        # View 4: Video Theater & mpv/ffplay/celluloid/vlc Launcher!
+        vids = snap.get("videos", [])
+        state["vid_sel"] = max(0, min(len(vids) - 1, state.get("vid_sel", 0))) if vids else 0
+        players = state.get("players", [])
+        p_idx = state.get("player_idx", 0) % max(1, len(players)) if players else 0
+        p_name = players[p_idx][0] if players else "none"
+        loop_on = state.get("vid_loop", True)
+
+        right_w = max(44, min(58, (cols * 44) // 100))
+        left_w = cols - right_w - 1
+        inner_lw = left_w - 2
+        img_h_rows = max(4, body_h - 2 - 2)
+
+        sel_v = vids[state["vid_sel"]] if vids else None
+        poster = cache.get_video_poster(sel_v["path"], sel_v.get("dur")) if sel_v else None
+        if state["kitty_gfx"] and poster:
+            kitty_seq, orig_sz, _ = cache.build_kitty_seq(poster, 3, 2, inner_lw, img_h_rows, cell_w, cell_h)
+            img_lines = ["" for _ in range(img_h_rows)]
+        else:
+            img_lines, orig_sz, _ = cache.render_halfblock(poster, inner_lw, img_h_rows)
+            if state["kitty_gfx"] and not poster:
+                kitty_seq = KITTY_DELETE_SEQ
+
+        if sel_v:
+            dur_txt = fmt_eta(sel_v["dur"]) if sel_v["dur"] is not None else "--"
+            info_line = (
+                f" {C_CYAN}{BOLD}{sel_v['name']}{RST}  "
+                f"{C_TEXT}{sel_v['res'] or '--'} {sel_v['fps']}{RST}  "
+                f"{C_YELLOW}{dur_txt}{RST}  "
+                f"{C_MUTED}{sel_v['size_mb']:.1f} MB{RST}"
+            )
+            prog_line = (
+                f" {C_GREEN}{BOLD}▶ Press [Enter] or [P]{RST} {C_SUB}to play via {C_CYAN}{BOLD}{p_name}{RST}"
+                f"  {C_SUB}• Loop:{RST} {C_GREEN if loop_on else C_MUTED}{'ON' if loop_on else 'OFF'}{RST}"
+                f"  {C_SUB}• [W] switch player{RST}"
+            )
+        else:
+            info_line = f" {C_MUTED}No .mp4/.mkv/.mov/.webm videos found under {state['root_name']}{RST}"
+            prog_line = f" {C_SUB}Videos appear automatically as soon as they finish encoding.{RST}"
+
+        left_box = make_box(
+            f"{C_TITLE}VIDEO POSTER PREVIEW{RST} {C_MUTED}({sel_v['rel'] if sel_v else '--'}){RST}",
+            f"{C_GREEN}{sel_v['res']}{RST}" if (sel_v and sel_v['res']) else f"{C_MUTED}--{RST}",
+            img_lines + [info_line, prog_line],
+            left_w,
+        )
+
+        # Right pane: Scrollable video list + player selector header
+        list_h = max(4, body_h - 6)
+        inner_rw = right_w - 2
+        p_avail = " ".join(
+            f"{bg(38, 92, 168)}{C_WHITE}{BOLD} {pn} {RST}" if i == p_idx else f"{C_MUTED}{pn}{RST}"
+            for i, (pn, _) in enumerate(players)
+        ) if players else f"{C_RED}No player installed (install mpv){RST}"
+        hint_mpv = "" if any(pn == "mpv" for pn, _ in players) else f" {C_MUTED}(tip: sudo apt install mpv){RST}"
+
+        v_rows = [
+            f" {C_SUB}Player:{RST} {p_avail}",
+            f" {C_SUB}Loop:{RST}   {C_GREEN if loop_on else C_MUTED}{'ON (infinite)' if loop_on else 'OFF (play once)'}{RST}{hint_mpv}",
+            f" {C_BORDER}{'─' * max(4, inner_rw - 2)}{RST}",
+        ]
+        if vids:
+            start_i = max(0, min(state["vid_sel"] - list_h // 2, max(0, len(vids) - list_h)))
+            for idx in range(start_i, min(len(vids), start_i + list_h)):
+                v = vids[idx]
+                dur_s = fmt_eta(v["dur"]) if v["dur"] is not None else "--"
+                meta = f"{v['res'] or ''} {dur_s} {v['size_mb']:.0f}MB".strip()
+                max_nm = max(12, inner_rw - len(meta) - 6)
+                nm = v["name"][:max_nm]
+                if idx == state["vid_sel"]:
+                    line = f"{bg(34, 72, 128)}{C_WHITE}{BOLD} ▶ {nm:<{max_nm}} {C_YELLOW}{meta}{RST}"
+                else:
+                    line = f"   {C_TEXT}{nm:<{max_nm}} {C_SUB}{meta}{RST}"
+                v_rows.append(line)
+        else:
+            v_rows.append(f" {C_MUTED}Waiting for rendered videos...{RST}")
+
+        while len(v_rows) < body_h - 2:
+            v_rows.append("")
+        right_box = make_box(
+            f"{C_TITLE}RENDERED VIDEOS{RST}",
+            f"{C_CYAN}{len(vids)} files{RST}",
+            v_rows[:body_h - 2],
+            right_w,
+        )
+        body_lines = [f"{left_box[i]} {right_box[i]}" for i in range(body_h)]
+        keys = (
+            f" {C_CYAN}[1-4]{C_SUB} Views  "
+            f"{C_CYAN}[↑/↓]{C_SUB} Select Video  "
+            f"{C_CYAN}[Enter/P]{C_SUB} Play ({p_name})  "
+            f"{C_CYAN}[W]{C_SUB} Switch Player  "
+            f"{C_CYAN}[O]{C_SUB} Loop  "
             f"{C_CYAN}[Q]{C_SUB} Quit{RST}"
         )
     else:
@@ -1243,9 +1468,10 @@ def render_frame(snap, state, cache, cols, rows, xpixel, ypixel):
             body_lines = [f"{left_box[i]} {right_col[i]}" for i in range(body_h)]
 
         keys = (
-            f" {C_CYAN}[1-3]{C_SUB} Cockpit/Full/Storyboard  "
+            f" {C_CYAN}[1-4]{C_SUB} Cockpit/Full/Story/Videos  "
             f"{C_CYAN}[←/→]{C_SUB} Scrub  "
             f"{C_CYAN}[Space]{C_SUB} Flipbook  "
+            f"{C_CYAN}[P]{C_SUB} Play MP4  "
             f"{C_CYAN}[L]{C_SUB} Live  "
             f"{C_CYAN}[Q]{C_SUB} Quit{RST}"
         )
@@ -1267,7 +1493,7 @@ def render_frame(snap, state, cache, cols, rows, xpixel, ypixel):
 def main():
     parser = argparse.ArgumentParser(description="render-tui — Read-Only Live Movie Render Monitor & Kitty HD Preview")
     parser.add_argument("path", nargs="?", default=".", help="Project or render directory to peek at (read-only)")
-    parser.add_argument("--view", choices=("1", "2", "3"), default="1", help="Initial view: 1=Cockpit, 2=Full HD, 3=Storyboard")
+    parser.add_argument("--view", choices=("1", "2", "3", "4"), default="1", help="Initial view: 1=Cockpit, 2=Full HD, 3=Storyboard, 4=Videos")
     parser.add_argument("--kitty", action="store_true", help="Open inside a Kitty window for crisp native HD frame preview")
     parser.add_argument("--no-kitty-gfx", action="store_true", help="Force half-block rendering even inside Kitty")
     args = parser.parse_args()
@@ -1318,6 +1544,10 @@ def main():
         "sb_sel": 0,
         "sb_tiles": [],
         "sb_gcols": 3,
+        "vid_sel": 0,
+        "vid_loop": True,
+        "players": detect_video_players(),
+        "player_idx": 0,
         "flash_msg": "",
         "flash_until": 0.0,
     }
@@ -1325,6 +1555,21 @@ def main():
     def flash(msg, secs=2.0):
         state["flash_msg"] = msg
         state["flash_until"] = time.monotonic() + secs
+
+    def play_selected_video(snap_now):
+        vids = snap_now.get("videos", [])
+        players = state["players"]
+        if not vids:
+            flash(f"{C_YELLOW}No rendered MP4/video files found yet{RST}")
+            return
+        if not players:
+            flash(f"{C_RED}No video player found (install mpv){RST}")
+            return
+        idx = max(0, min(len(vids) - 1, state["vid_sel"])) if state["view"] == "4" else 0
+        v = vids[idx]
+        p_name, p_path = players[state["player_idx"] % len(players)]
+        launch_video_player(p_name, p_path, v["path"], loop=state["vid_loop"])
+        flash(f"{C_GREEN}▶ Playing {v['name']} via {p_name}{RST}", 3.0)
 
     fd = sys.stdin.fileno()
     old_term = termios.tcgetattr(fd)
@@ -1365,10 +1610,27 @@ def main():
             ch = os.read(fd, 8)
             if ch in (b"q", b"Q", b"\x03", b"\x1b"):
                 break
-            elif ch in (b"1", b"2", b"3"):
+            elif ch in (b"1", b"2", b"3", b"4"):
                 state["view"] = ch.decode()
-                if state["view"] == "3":
+                if state["view"] in ("3", "4"):
                     state["flipbook"] = False
+            elif ch in (b"p", b"P"):
+                play_selected_video(snap)
+            elif state["view"] == "4":
+                vids = snap.get("videos", [])
+                if ch in (b"\x1b[B", b"j") and vids:
+                    state["vid_sel"] = (state["vid_sel"] + 1) % len(vids)
+                elif ch in (b"\x1b[A", b"k") and vids:
+                    state["vid_sel"] = (state["vid_sel"] - 1) % len(vids)
+                elif ch in (b"\r", b"\n") and vids:
+                    play_selected_video(snap)
+                elif ch in (b"w", b"W") and state["players"]:
+                    state["player_idx"] = (state["player_idx"] + 1) % len(state["players"])
+                    pn = state["players"][state["player_idx"]][0]
+                    flash(f"{C_CYAN}Video player: {pn}{RST}")
+                elif ch in (b"o", b"O"):
+                    state["vid_loop"] = not state["vid_loop"]
+                    flash(f"{C_CYAN}Video loop: {'ON' if state['vid_loop'] else 'OFF'}{RST}")
             elif state["view"] == "3":
                 tiles = state["sb_tiles"]
                 gcols = max(1, state["sb_gcols"])
