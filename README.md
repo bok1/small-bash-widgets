@@ -67,8 +67,9 @@ bam-tui T0_Ecoli_hg38.bam T120_Ecoli_hg38.bam    # Synchronized 2-BAM T0 vs T120
 
 Watches any rendering image sequence (Blender / Molecular Nodes / Manim / etc.) **100% read-only** — zero writes to your project folder, <1% CPU, 0 VRAM.
 
-- **Live Kitty HD Frame Preview:** Displays the newest completed 4K/HD PNG frame directly in Kitty using native pixels (auto-skips mid-write files and caches decoded frames).
-- **Scrub & Flipbook Playback:** Press `←`/`→` to scrub through rendered frames, `Space` to play a live flipbook loop right inside Kitty, `L` to snap back to live auto-follow, or `2` for fullscreen frame inspection.
+- **Live Kitty HD Frame Preview (`[1]` Cockpit / `[2]` Full HD):** Displays the newest completed 4K/HD PNG frame directly in Kitty using native pixels (auto-skips mid-write files and caches decoded frames).
+- **Storyboard Contact Sheet (`[3]` Storyboard):** Toggle `[M]` between **Scene Timeline** (`3×3` or `4×3` evenly spaced keyframes across your rendering scene) and **All Scenes (`S1`–`S7`)** movie overview; navigate tiles with arrow keys and press `Enter` to inspect any frame in Full HD.
+- **Scrub & Flipbook Playback:** Press `←`/`→` to scrub through rendered frames, `Space` to play a live flipbook loop right inside Kitty, or `L` to snap back to live auto-follow.
 - **Live GPU / CPU / RAM & Scene ETA Cockpit:** Real-time NVIDIA GPU util/VRAM/power/temp/fan/clocks + CPU/RAM sparklines + active render PID + per-scene progress bars & movie ETA (auto-reads `film/*.toml` if present).
 
 ```bash
