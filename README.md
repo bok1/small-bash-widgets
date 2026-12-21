@@ -63,6 +63,20 @@ bam-tui T0_Ecoli_hg38.bam T120_Ecoli_hg38.bam    # Synchronized 2-BAM T0 vs T120
 
 ---
 
+### `render-tui` — Read-Only Live Movie Render Monitor & Kitty HD Previewer
+
+Watches any rendering image sequence (Blender / Molecular Nodes / Manim / etc.) **100% read-only** — zero writes to your project folder, <1% CPU, 0 VRAM.
+
+- **Live Kitty HD Frame Preview:** Displays the newest completed 4K/HD PNG frame directly in Kitty using native pixels (auto-skips mid-write files and caches decoded frames).
+- **Scrub & Flipbook Playback:** Press `←`/`→` to scrub through rendered frames, `Space` to play a live flipbook loop right inside Kitty, `L` to snap back to live auto-follow, or `2` for fullscreen frame inspection.
+- **Live GPU / CPU / RAM & Scene ETA Cockpit:** Real-time NVIDIA GPU util/VRAM/power/temp/fan/clocks + CPU/RAM sparklines + active render PID + per-scene progress bars & movie ETA (auto-reads `film/*.toml` if present).
+
+```bash
+render-tui /path/to/render_project --kitty
+```
+
+---
+
 ## Requirements (Ubuntu / PipeWire)
 
 - Linux with **PipeWire** (`pw-cat`, `pw-play`, `wpctl`) and **ffmpeg** (for `cam-tui`)

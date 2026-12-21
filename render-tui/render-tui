@@ -1,0 +1,1031 @@
+#!/usr/bin/python3
+"""
+render-tui — 100% Read-Only Live Movie Render Monitor & Kitty HD Previewer
+Watches any rendering image sequence (Blender/Molecular Nodes/Manim/etc.) while
+displaying the newest rendered frame in crisp native Kitty pixels alongside live
+RTX GPU, CPU, RAM, per-scene progress, and ETA telemetry.
+
+NEVER writes to the watched project directory — purely read-only peeking.
+
+Usage:
+  render-tui [project_dir] [--kitty]
+"""
+
+import argparse
+import base64
+import collections
+import fcntl
+import glob
+import math
+import os
+import re
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+import tomllib
+import tty
+
+import numpy as np
+from PIL import Image
+
+RST = "\x1b[0m"
+BOLD = "\x1b[1m"
+SYNC_START = "\x1b[?2026h"
+SYNC_END = "\x1b[?2026l"
+KITTY_DELETE_SEQ = "\x1b_Ga=d,d=i,i=1,q=2;\x1b\\"
+
+
+def fg(r, g, b):
+    return f"\x1b[38;2;{int(r)};{int(g)};{int(b)}m"
+
+
+def bg(r, g, b):
+    return f"\x1b[48;2;{int(r)};{int(g)};{int(b)}m"
+
+
+C_BORDER = fg(64, 76, 96)
+C_TITLE = fg(235, 242, 250) + BOLD
+C_SUB = fg(138, 152, 174)
+C_MUTED = fg(92, 106, 126)
+C_TEXT = fg(224, 232, 242)
+C_WHITE = fg(252, 253, 255)
+C_CYAN = fg(78, 198, 255)
+C_GREEN = fg(82, 214, 115)
+C_LIME = fg(138, 224, 92)
+C_YELLOW = fg(247, 204, 72)
+C_ORANGE = fg(250, 148, 52)
+C_RED = fg(255, 86, 92)
+C_PURPLE = fg(194, 118, 255)
+
+BLOCKS = " ▁▂▃▄▅▆▇█"
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+NUM_RE = re.compile(r"(\d+)")
+IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+
+
+def vis_len(s):
+    return len(ANSI_RE.sub("", s))
+
+
+def pad_vis(s, width, align="left"):
+    vl = vis_len(s)
+    if vl >= width:
+        out = []
+        count = 0
+        i = 0
+        while i < len(s) and count < width:
+            if s[i] == "\x1b":
+                m = ANSI_RE.match(s, i)
+                if m:
+                    out.append(m.group(0))
+                    i = m.end()
+                    continue
+            out.append(s[i])
+            count += 1
+            i += 1
+        out.append(RST)
+        return "".join(out)
+    diff = width - vl
+    if align == "right":
+        return (" " * diff) + s
+    if align == "center":
+        l = diff // 2
+        return (" " * l) + s + (" " * (diff - l))
+    return s + (" " * diff)
+
+
+def make_box(title, right_title, content_lines, width, border_color=C_BORDER):
+    inner_w = max(2, width - 2)
+    t_vis = vis_len(title)
+    r_vis = vis_len(right_title)
+    if right_title:
+        dash_count = max(1, inner_w - t_vis - r_vis - 6)
+        top = (
+            f"{border_color}╭─{RST} {title} "
+            f"{border_color}{'─' * dash_count}{RST} {right_title} {border_color}─╮{RST}"
+        )
+        if vis_len(top) != width:
+            hdr = pad_vis(f"{title}  {right_title}", inner_w - 2)
+            top = f"{border_color}╭─{RST}{hdr}{border_color}─╮{RST}"
+    else:
+        dash_count = max(1, inner_w - t_vis - 3)
+        top = f"{border_color}╭─{RST} {title} {border_color}{'─' * dash_count}╮{RST}"
+        if vis_len(top) != width:
+            hdr = pad_vis(title, inner_w - 2)
+            top = f"{border_color}╭─{RST}{hdr}{border_color}─╮{RST}"
+
+    rows = [top]
+    for line in content_lines:
+        rows.append(f"{border_color}│{RST}{pad_vis(line, inner_w)}{border_color}│{RST}")
+    rows.append(f"{border_color}╰{'─' * inner_w}╯{RST}")
+    return rows
+
+
+def natural_key(path):
+    base = os.path.basename(path)
+    return [int(t) if t.isdigit() else t.lower() for t in NUM_RE.split(base)]
+
+
+def fmt_eta(seconds):
+    if seconds is None or seconds < 0 or math.isinf(seconds) or math.isnan(seconds):
+        return "--"
+    s = int(round(seconds))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h {m:02d}m"
+    if m > 0:
+        return f"{m}m {sec:02d}s"
+    return f"{sec}s"
+
+
+def detect_kitty_graphics():
+    term = os.environ.get("TERM", "").lower()
+    prog = os.environ.get("TERM_PROGRAM", "").lower()
+    return bool(os.environ.get("KITTY_WINDOW_ID") or "kitty" in term or prog in ("ghostty", "wezterm"))
+
+
+def get_term_geometry():
+    try:
+        packed = fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b"\x00" * 8)
+        rows, cols, xp, yp = struct.unpack("HHHH", packed)
+        if cols > 0 and rows > 0:
+            return cols, rows, xp, yp
+    except Exception:
+        pass
+    sz = shutil.get_terminal_size((140, 40))
+    return sz.columns, sz.lines, 0, 0
+
+
+# --- Background System & Project Read-Only Monitor ---
+
+class SystemAndRenderMonitor:
+    def __init__(self, root_dir):
+        self.root_dir = os.path.abspath(root_dir)
+        self.lock = threading.Lock()
+        self.running = False
+        self.thread = None
+
+        # Telemetry histories
+        self.gpu_hist = collections.deque(maxlen=48)
+        self.cpu_hist = collections.deque(maxlen=48)
+        self._prev_cpu = None
+
+        self.gpu = {
+            "name": "GPU", "util": 0.0, "vram_used": 0.0, "vram_total": 1.0,
+            "temp": 0.0, "power": 0.0, "power_lim": 450.0, "fan": 0.0, "clock": 0.0, "ok": False,
+        }
+        self.cpu = {
+            "pct": 0.0, "cores": os.cpu_count() or 1,
+            "load1": 0.0, "load5": 0.0, "ram_used_gb": 0.0, "ram_total_gb": 1.0,
+        }
+        self.render_proc = None  # dict(pid, pcpu, pmem, etime, cmd)
+
+        # Render project state (strictly read-only!)
+        self.active_dir = None
+        self.frames = []          # sorted completed frame paths in active_dir
+        self.sec_per_frame = None
+        self.film_meta = None     # parsed film/*.toml if found
+        self.scenes_progress = [] # list of dicts(nr, name, done, total, active)
+        self.log_tail = []
+        self.log_name = ""
+
+    def start(self):
+        self.running = True
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.running = False
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=1.5)
+
+    def _poll_gpu(self):
+        try:
+            out = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed,clocks.gr",
+                    "--format=csv,noheader,nounits",
+                ],
+                text=True, stderr=subprocess.DEVNULL, timeout=1.5,
+            ).strip().splitlines()
+            if not out:
+                return
+            parts = [p.strip() for p in out[0].split(",")]
+            if len(parts) >= 9:
+                def fnum(s, default=0.0):
+                    try:
+                        return float(s)
+                    except ValueError:
+                        return default
+                g = {
+                    "name": parts[0].replace("NVIDIA GeForce ", ""),
+                    "util": fnum(parts[1]),
+                    "vram_used": fnum(parts[2]),
+                    "vram_total": max(1.0, fnum(parts[3], 1.0)),
+                    "temp": fnum(parts[4]),
+                    "power": fnum(parts[5]),
+                    "power_lim": max(1.0, fnum(parts[6], 450.0)),
+                    "fan": fnum(parts[7]),
+                    "clock": fnum(parts[8]),
+                    "ok": True,
+                }
+                with self.lock:
+                    self.gpu = g
+                    self.gpu_hist.append(g["util"])
+        except Exception:
+            pass
+
+    def _poll_cpu_ram(self):
+        try:
+            with open("/proc/stat", "r") as f:
+                toks = f.readline().split()
+            vals = [int(x) for x in toks[1:9]]
+            idle = vals[3] + vals[4]
+            total = sum(vals)
+            pct = 0.0
+            if self._prev_cpu is not None:
+                dt = max(1, total - self._prev_cpu[0])
+                di = idle - self._prev_cpu[1]
+                pct = max(0.0, min(100.0, 100.0 * (1.0 - di / dt)))
+            self._prev_cpu = (total, idle)
+
+            load1, load5 = os.getloadavg()[:2]
+
+            mem_tot, mem_avail = 1, 0
+            with open("/proc/meminfo", "r") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        mem_tot = int(line.split()[1])
+                    elif line.startswith("MemAvailable:"):
+                        mem_avail = int(line.split()[1])
+            used_gb = (mem_tot - mem_avail) / (1024.0 * 1024.0)
+            tot_gb = mem_tot / (1024.0 * 1024.0)
+
+            with self.lock:
+                self.cpu["pct"] = pct
+                self.cpu["load1"] = load1
+                self.cpu["load5"] = load5
+                self.cpu["ram_used_gb"] = used_gb
+                self.cpu["ram_total_gb"] = max(0.1, tot_gb)
+                self.cpu_hist.append(pct)
+        except Exception:
+            pass
+
+    def _poll_render_proc(self):
+        try:
+            out = subprocess.check_output(
+                ["ps", "-eo", "pid,pcpu,pmem,etime,args", "--sort=-pcpu"],
+                text=True, stderr=subprocess.DEVNULL, timeout=1.5,
+            )
+            found = None
+            for line in out.splitlines()[1:40]:
+                low = line.lower()
+                if "render-tui" in low or "ps -eo" in low:
+                    continue
+                if any(k in low for k in ("render_scene", "blender", "manim", "cycles", "ffmpeg")):
+                    parts = line.strip().split(None, 4)
+                    if len(parts) == 5:
+                        found = {
+                            "pid": parts[0], "pcpu": parts[1], "pmem": parts[2],
+                            "etime": parts[3], "cmd": parts[4],
+                        }
+                        break
+            with self.lock:
+                self.render_proc = found
+        except Exception:
+            pass
+
+    def _scan_project(self):
+        """Strictly read-only scan for newest rendered frames, film/*.toml, and latest log."""
+        now = time.time()
+        search_root = os.path.join(self.root_dir, "renders")
+        if not os.path.isdir(search_root):
+            search_root = self.root_dir
+
+        # Find newest completed image file (skip .git, .venv, __pycache__)
+        newest_img = None
+        newest_mtime = -1.0
+        newest_log = None
+        newest_log_mtime = -1.0
+
+        for dirpath, dirnames, filenames in os.walk(search_root):
+            dirnames[:] = [d for d in dirnames if d not in (".git", ".venv", "__pycache__", "node_modules")]
+            for fn in filenames:
+                low = fn.lower()
+                full = os.path.join(dirpath, fn)
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                if low.endswith(IMG_EXTS):
+                    # Ensure file isn't mid-write (older than 0.35s and >1 KB)
+                    if (now - st.st_mtime) >= 0.35 and st.st_size > 1024:
+                        if st.st_mtime > newest_mtime:
+                            newest_mtime = st.st_mtime
+                            newest_img = full
+                elif low.endswith(".log"):
+                    if st.st_mtime > newest_log_mtime:
+                        newest_log_mtime = st.st_mtime
+                        newest_log = full
+
+        active_dir = os.path.dirname(newest_img) if newest_img else None
+        frames = []
+        sec_per_frame = None
+        if active_dir and os.path.isdir(active_dir):
+            cand = []
+            for fn in os.listdir(active_dir):
+                if fn.lower().endswith(IMG_EXTS):
+                    fp = os.path.join(active_dir, fn)
+                    try:
+                        st = os.stat(fp)
+                        if (now - st.st_mtime) >= 0.35 and st.st_size > 1024:
+                            cand.append((fp, st.st_mtime))
+                    except OSError:
+                        pass
+            cand.sort(key=lambda x: natural_key(x[0]))
+            frames = [c[0] for c in cand]
+
+            # Estimate seconds per frame from recent completed mtimes (last 12 frames by mtime)
+            by_mtime = sorted(cand, key=lambda x: x[1])
+            recent = by_mtime[-12:]
+            if len(recent) >= 2:
+                deltas = [recent[i][1] - recent[i - 1][1] for i in range(1, len(recent))]
+                # Keep realistic render intervals (0.1s .. 600s)
+                good = [d for d in deltas if 0.05 <= d <= 600.0]
+                if good:
+                    sec_per_frame = sum(good) / len(good)
+
+        # Parse film/*.toml (read-only!) if present to get exact multi-scene progress & movie ETA
+        film_meta = None
+        scenes_prog = []
+        film_tomls = sorted(glob.glob(os.path.join(self.root_dir, "film", "film*.toml")))
+        if film_tomls:
+            # Prefer matching film name from active_dir path (e.g. film1)
+            chosen_toml = film_tomls[0]
+            if active_dir:
+                for tp in film_tomls:
+                    stem = os.path.splitext(os.path.basename(tp))[0]
+                    if stem in active_dir:
+                        chosen_toml = tp
+                        break
+            try:
+                with open(chosen_toml, "rb") as f:
+                    data = tomllib.load(f)
+                film_stem = os.path.splitext(os.path.basename(chosen_toml))[0]
+                fps = int(data.get("bilder_per_sekund", 24))
+                # Infer active quality folder name from active_dir (e.g. slutt / utkast / farge)
+                qual = "slutt"
+                if active_dir:
+                    for qname in data.get("kvalitet", {}).keys():
+                        if f"/{qname}/" in active_dir or active_dir.endswith(f"/{qname}"):
+                            qual = qname
+                            break
+                qinfo = data.get("kvalitet", {}).get(qual, {})
+                film_meta = {
+                    "film": film_stem,
+                    "title": data.get("tittel", film_stem),
+                    "fps": fps,
+                    "quality": qual,
+                    "res": qinfo.get("opplosning", []),
+                    "samples": qinfo.get("samples"),
+                }
+                for sc in data.get("scene", []):
+                    nr = int(sc.get("nr", 0))
+                    navn = sc.get("navn", f"Scene {nr}")
+                    dur_s = max(0.0, float(sc.get("slutt", 0)) - float(sc.get("start", 0)))
+                    tot_f = max(1, int(round(dur_s * fps)))
+                    s_dir = os.path.join(self.root_dir, "renders", film_stem, f"scene{nr}", qual, "bilder")
+                    done_f = 0
+                    if os.path.isdir(s_dir):
+                        done_f = sum(1 for fn in os.listdir(s_dir) if fn.lower().endswith(IMG_EXTS))
+                    is_act = (active_dir == s_dir)
+                    scenes_prog.append({
+                        "nr": nr, "name": navn, "done": done_f, "total": tot_f,
+                        "dir": s_dir, "active": is_act,
+                    })
+            except Exception:
+                pass
+
+        # Tail latest log file (read-only)
+        log_tail = []
+        log_name = ""
+        if newest_log:
+            log_name = os.path.basename(newest_log)
+            try:
+                with open(newest_log, "r", encoding="utf-8", errors="replace") as f:
+                    raw_lines = [l.rstrip() for l in f.readlines() if l.strip()]
+                log_tail = raw_lines[-6:]
+            except OSError:
+                pass
+
+        with self.lock:
+            self.active_dir = active_dir
+            self.frames = frames
+            self.sec_per_frame = sec_per_frame
+            self.film_meta = film_meta
+            self.scenes_progress = scenes_prog
+            self.log_tail = log_tail
+            self.log_name = log_name
+
+    def _loop(self):
+        tick = 0
+        while self.running:
+            self._poll_cpu_ram()
+            self._poll_gpu()
+            if tick % 2 == 0:
+                self._scan_project()
+            if tick % 3 == 0:
+                self._poll_render_proc()
+            tick += 1
+            for _ in range(10):
+                if not self.running:
+                    break
+                time.sleep(0.1)
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                "gpu": dict(self.gpu),
+                "gpu_hist": list(self.gpu_hist),
+                "cpu": dict(self.cpu),
+                "cpu_hist": list(self.cpu_hist),
+                "render_proc": dict(self.render_proc) if self.render_proc else None,
+                "active_dir": self.active_dir,
+                "frames": list(self.frames),
+                "sec_per_frame": self.sec_per_frame,
+                "film_meta": dict(self.film_meta) if self.film_meta else None,
+                "scenes_progress": [dict(s) for s in self.scenes_progress],
+                "log_tail": list(self.log_tail),
+                "log_name": self.log_name,
+            }
+
+
+# --- Cached Kitty HD & Half-Block Image Renderer ---
+
+class FrameImageCache:
+    """Caches decoded & resized RGB buffers so 4K PNGs are only decoded ONCE per new frame!"""
+
+    def __init__(self):
+        self.key = None
+        self.rgb = None
+        self.orig_size = (0, 0)
+        self.file_mb = 0.0
+        self.temp_tracker = []
+        self.last_kitty_key = None
+
+    def load_for_box(self, path, target_px_w, target_px_h):
+        if not path or not os.path.exists(path):
+            return None, (0, 0), 0.0
+        try:
+            st = os.stat(path)
+            cache_key = (path, st.st_mtime_ns, target_px_w, target_px_h)
+            if cache_key == self.key and self.rgb is not None:
+                return self.rgb, self.orig_size, self.file_mb
+
+            with Image.open(path) as im:
+                orig_w, orig_h = im.size
+                im_rgb = im.convert("RGB")
+                src_ar = orig_w / float(max(1, orig_h))
+                box_ar = target_px_w / float(max(1, target_px_h))
+                if box_ar > src_ar:
+                    out_h = max(24, min(orig_h, int(target_px_h)))
+                    out_w = max(32, int(round(out_h * src_ar)))
+                else:
+                    out_w = max(32, min(orig_w, int(target_px_w)))
+                    out_h = max(24, int(round(out_w / src_ar)))
+                resized = im_rgb.resize((out_w, out_h), Image.Resampling.BILINEAR)
+                arr = np.asarray(resized, dtype=np.uint8)
+
+            self.key = cache_key
+            self.rgb = arr
+            self.orig_size = (orig_w, orig_h)
+            self.file_mb = st.st_size / (1024.0 * 1024.0)
+            return self.rgb, self.orig_size, self.file_mb
+        except Exception:
+            return self.rgb, self.orig_size, self.file_mb
+
+    def build_kitty_seq(self, path, top_row_1b, left_col_1b, box_cols, box_rows, cell_w, cell_h):
+        box_px_w = max(32, int(box_cols * cell_w))
+        box_px_h = max(24, int(box_rows * cell_h))
+        arr, orig_sz, fmb = self.load_for_box(path, box_px_w, box_px_h)
+        if arr is None:
+            return "", orig_sz, fmb
+
+        img_h, img_w = arr.shape[0], arr.shape[1]
+        src_ar = img_w / float(max(1, img_h))
+        box_ar = box_px_w / float(max(1, box_px_h))
+        if box_ar > src_ar:
+            disp_h = box_px_h
+            disp_w = disp_h * src_ar
+        else:
+            disp_w = box_px_w
+            disp_h = disp_w / src_ar
+
+        place_cols = max(2, min(box_cols, int(round(disp_w / max(1.0, cell_w)))))
+        place_rows = max(1, min(box_rows, int(round(disp_h / max(1.0, cell_h)))))
+        off_c = max(0, (box_cols - place_cols) // 2)
+        off_r = max(0, (box_rows - place_rows) // 2)
+
+        fd, tmp_path = tempfile.mkstemp(prefix="tty-graphics-protocol-render-", dir="/tmp")
+        try:
+            os.write(fd, arr.tobytes())
+        finally:
+            os.close(fd)
+
+        self.temp_tracker.append(tmp_path)
+        if len(self.temp_tracker) > 6:
+            old = self.temp_tracker.pop(0)
+            if os.path.exists(old):
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass
+
+        b64_path = base64.b64encode(tmp_path.encode("utf-8")).decode("ascii")
+        r_pos = top_row_1b + off_r
+        c_pos = left_col_1b + off_c
+        seq = (
+            f"\x1b[{r_pos};{c_pos}H"
+            f"\x1b_Ga=T,f=24,t=t,s={img_w},v={img_h},c={place_cols},r={place_rows},i=1,p=1,C=1,q=2;{b64_path}\x1b\\"
+        )
+        return seq, orig_sz, fmb
+
+    def render_halfblock(self, path, box_w, box_h):
+        arr, orig_sz, fmb = self.load_for_box(path, box_w, box_h * 2)
+        if arr is None:
+            msg = pad_vis(f"{C_SUB}Waiting for rendered frames...{RST}", box_w, "center")
+            return [msg if i == box_h // 2 else (" " * box_w) for i in range(box_h)], orig_sz, fmb
+
+        src_h, src_w = arr.shape[0], arr.shape[1]
+        px_w = max(2, min(box_w, src_w))
+        px_h = max(2, (min(box_h * 2, src_h) // 2) * 2)
+        if px_w != src_w or px_h != src_h:
+            arr = np.asarray(Image.fromarray(arr).resize((px_w, px_h), Image.Resampling.BILINEAR), dtype=np.uint8)
+
+        ch_h = px_h // 2
+        pad_top = max(0, (box_h - ch_h) // 2)
+        pad_left = max(0, (box_w - px_w) // 2)
+        pad_right = max(0, box_w - px_w - pad_left)
+        lpad, rpad = " " * pad_left, " " * pad_right
+
+        lines = [" " * box_w for _ in range(pad_top)]
+        for r in range(ch_h):
+            top = arr[r * 2]
+            bot = arr[r * 2 + 1]
+            parts = [lpad]
+            last = None
+            for c in range(px_w):
+                k = (int(top[c, 0]), int(top[c, 1]), int(top[c, 2]), int(bot[c, 0]), int(bot[c, 1]), int(bot[c, 2]))
+                if k != last:
+                    parts.append(f"\x1b[38;2;{k[0]};{k[1]};{k[2]};48;2;{k[3]};{k[4]};{k[5]}m▀")
+                    last = k
+                else:
+                    parts.append("▀")
+            parts.append(RST + rpad)
+            lines.append("".join(parts))
+
+        while len(lines) < box_h:
+            lines.append(" " * box_w)
+        return lines[:box_h], orig_sz, fmb
+
+    def cleanup(self):
+        for p in self.temp_tracker:
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
+
+# --- UI Widgets ---
+
+def mini_bar(frac, width, col):
+    frac = max(0.0, min(1.0, float(frac)))
+    filled = int(round(frac * width))
+    return f"{col}{'█' * filled}{fg(44, 50, 64)}{'░' * max(0, width - filled)}{RST}"
+
+
+def sparkline(vals, width, col, vmax=100.0):
+    if width < 2:
+        return ""
+    if not vals:
+        return f"{fg(44, 50, 64)}{'▁' * width}{RST}"
+    arr = vals[-width:]
+    pad = [0.0] * max(0, width - len(arr)) + arr
+    out = []
+    for v in pad:
+        idx = max(1, min(8, int(round((max(0.0, min(vmax, v)) / max(1.0, vmax)) * 7)) + 1))
+        out.append(BLOCKS[idx])
+    return f"{col}{''.join(out)}{RST}"
+
+
+def render_gpu_box(snap, width):
+    inner_w = max(24, width - 2)
+    g = snap["gpu"]
+    lines = []
+    if not g["ok"]:
+        lines.append(f" {C_MUTED}nvidia-smi unavailable{RST}")
+        return make_box(f"{C_TITLE}GPU TELEMETRY{RST}", "", lines, width)
+
+    bw = max(10, inner_w - 22)
+    ucol = C_GREEN if g["util"] >= 70 else (C_CYAN if g["util"] >= 20 else C_SUB)
+    lines.append(f" {C_SUB}Util{RST}  {mini_bar(g['util'] / 100.0, bw, ucol)} {ucol}{BOLD}{g['util']:5.0f}%{RST}")
+
+    v_frac = g["vram_used"] / g["vram_total"]
+    vcol = C_RED if v_frac > 0.90 else (C_YELLOW if v_frac > 0.75 else C_CYAN)
+    v_txt = f"{g['vram_used']/1024:.1f}/{g['vram_total']/1024:.0f}G"
+    lines.append(f" {C_SUB}VRAM{RST}  {mini_bar(v_frac, bw, vcol)} {vcol}{BOLD}{v_txt:>8}{RST}")
+
+    p_frac = g["power"] / g["power_lim"]
+    pcol = C_ORANGE if p_frac > 0.80 else C_YELLOW
+    lines.append(f" {C_SUB}Power{RST} {mini_bar(p_frac, bw, pcol)} {pcol}{BOLD}{g['power']:5.0f}W{RST}")
+
+    tcol = C_RED if g["temp"] >= 80 else (C_ORANGE if g["temp"] >= 70 else C_GREEN)
+    lines.append(
+        f" {C_SUB}Temp:{RST} {tcol}{BOLD}{g['temp']:.0f}°C{RST}  "
+        f"{C_SUB}Fan:{RST} {C_TEXT}{g['fan']:.0f}%{RST}  "
+        f"{C_SUB}Clk:{RST} {C_TEXT}{g['clock']:.0f}MHz{RST}"
+    )
+    lines.append(f" {C_MUTED}Load:{RST} {sparkline(snap['gpu_hist'], max(8, inner_w - 8), ucol)}")
+
+    return make_box(f"{C_TITLE}{g['name']}{RST}", f"{ucol}{BOLD}{g['util']:.0f}%{RST}", lines, width)
+
+
+def render_cpu_box(snap, width):
+    inner_w = max(24, width - 2)
+    c = snap["cpu"]
+    bw = max(10, inner_w - 22)
+    ccol = C_ORANGE if c["pct"] > 80 else C_CYAN
+    r_frac = c["ram_used_gb"] / c["ram_total_gb"]
+    rcol = C_RED if r_frac > 0.88 else C_PURPLE
+
+    lines = [
+        f" {C_SUB}CPU {RST}  {mini_bar(c['pct'] / 100.0, bw, ccol)} {ccol}{BOLD}{c['pct']:5.1f}%{RST}",
+        f" {C_SUB}RAM {RST}  {mini_bar(r_frac, bw, rcol)} {rcol}{BOLD}{c['ram_used_gb']:.0f}/{c['ram_total_gb']:.0f}G{RST}",
+        f" {C_MUTED}Hist:{RST} {sparkline(snap['cpu_hist'], max(8, inner_w - 8), ccol)}",
+    ]
+
+    rp = snap["render_proc"]
+    if rp:
+        cmd_short = rp["cmd"].split("/")[-1] if "/" in rp["cmd"].split()[0] else rp["cmd"]
+        # Trim python venv prefix if present
+        if "scripts/" in rp["cmd"]:
+            cmd_short = rp["cmd"][rp["cmd"].index("scripts/") :]
+        lines.append(f" {C_GREEN}●{RST} {C_TEXT}{BOLD}PID {rp['pid']}{RST} {C_SUB}({rp['etime']} • {rp['pcpu']}% CPU){RST}")
+        lines.append(f" {C_MUTED}{cmd_short}{RST}")
+    else:
+        lines.append(f" {C_MUTED}○ No active render process detected{RST}")
+
+    return make_box(
+        f"{C_TITLE}CPU & MEMORY{RST}",
+        f"{C_SUB}Load {c['load1']:.1f} ({c['cores']}T){RST}",
+        lines,
+        width,
+    )
+
+
+def render_pipeline_box(snap, width, target_h):
+    inner_w = max(24, width - 2)
+    inner_h = max(4, target_h - 2)
+    lines = []
+
+    fm = snap["film_meta"]
+    scenes = snap["scenes_progress"]
+    spf = snap["sec_per_frame"]
+
+    if fm and scenes:
+        tot_done = sum(s["done"] for s in scenes)
+        tot_all = max(1, sum(s["total"] for s in scenes))
+        pct = 100.0 * tot_done / tot_all
+        rem_movie = max(0, tot_all - tot_done) * spf if spf else None
+
+        res_s = f"{fm['res'][0]}×{fm['res'][1]}" if len(fm.get("res", [])) == 2 else ""
+        samp_s = f" • {fm['samples']}spp" if fm.get("samples") else ""
+        lines.append(f" {C_CYAN}{BOLD}{fm['title']}{RST} {C_SUB}({fm['quality']} {res_s}{samp_s}){RST}")
+
+        bw = max(10, inner_w - 24)
+        lines.append(f" {C_TEXT}Total{RST} {mini_bar(tot_done / tot_all, bw, C_GREEN)} {C_GREEN}{BOLD}{pct:4.1f}%{RST} {C_SUB}{tot_done}/{tot_all}{RST}")
+
+        pace_s = f"{spf:.1f}s/fr ({60.0/spf:.1f}/m)" if spf else "--"
+        lines.append(f" {C_SUB}Pace:{RST} {C_TEXT}{pace_s}{RST}  {C_SUB}Film ETA:{RST} {C_YELLOW}{BOLD}{fmt_eta(rem_movie)}{RST}")
+        lines.append(f" {C_BORDER}{'─' * max(2, inner_w - 2)}{RST}")
+
+        sbw = max(6, inner_w - 30)
+        for sc in scenes:
+            f_sc = sc["done"] / max(1, sc["total"])
+            col = C_GREEN if sc["done"] >= sc["total"] else (C_CYAN if sc["active"] else C_SUB)
+            mark = "▶" if sc["active"] else ("✓" if sc["done"] >= sc["total"] else "·")
+            sname = sc["name"][:14]
+            lines.append(
+                f" {col}{mark} S{sc['nr']}{RST} {C_TEXT}{sname:<14}{RST} "
+                f"{mini_bar(f_sc, sbw, col)} {col}{sc['done']:>3}/{sc['total']:<3}{RST}"
+            )
+    else:
+        n_fr = len(snap["frames"])
+        pace_s = f"{spf:.1f}s/fr" if spf else "--"
+        lines.append(f" {C_SUB}Active dir:{RST} {C_TEXT}{os.path.basename(snap['active_dir'] or 'none')}{RST}")
+        lines.append(f" {C_SUB}Frames:{RST} {C_GREEN}{BOLD}{n_fr}{RST}   {C_SUB}Pace:{RST} {C_TEXT}{pace_s}{RST}")
+
+    # Optional log tail if room remains
+    if snap["log_tail"] and (inner_h - len(lines)) >= 3:
+        lines.append(f" {C_BORDER}{'─' * max(2, inner_w - 2)}{RST}")
+        lines.append(f" {C_SUB}LOG ({snap['log_name']}){RST}")
+        rem = inner_h - len(lines)
+        for lg in snap["log_tail"][-rem:]:
+            lines.append(f" {C_MUTED}{lg}{RST}")
+
+    while len(lines) < inner_h:
+        lines.append("")
+    lines = lines[:inner_h]
+
+    right_t = f"{C_GREEN}READ-ONLY{RST}"
+    return make_box(f"{C_TITLE}RENDER PIPELINE{RST}", right_t, lines, width)
+
+
+def render_frame(snap, state, cache, cols, rows, xpixel, ypixel):
+    cols = max(84, cols)
+    rows = max(24, rows)
+    cell_w = (xpixel / cols) if xpixel > 0 else 9.0
+    cell_h = (ypixel / rows) if ypixel > 0 else 18.0
+
+    frames = snap["frames"]
+    n_frames = len(frames)
+    if n_frames > 0:
+        if state["follow_live"] and not state["flipbook"]:
+            state["frame_idx"] = n_frames - 1
+        else:
+            state["frame_idx"] = max(0, min(n_frames - 1, state["frame_idx"]))
+        cur_path = frames[state["frame_idx"]]
+    else:
+        cur_path = None
+
+    # Top Navigation Bar (1 row)
+    tabs = [("1", "Cockpit"), ("2", "Full HD Frame")]
+    tab_str = " ".join(
+        f"{bg(38, 92, 168)}{C_WHITE}{BOLD} {k}:{n} {RST}" if state["view"] == k else f"{bg(30, 36, 48)}{C_SUB} {k}:{n} {RST}"
+        for k, n in tabs
+    )
+    mode_tag = (
+        f"{bg(132, 54, 198)}{C_WHITE}{BOLD} ▶ FLIPBOOK {RST}"
+        if state["flipbook"]
+        else (
+            f"{bg(34, 96, 56)}{C_WHITE}{BOLD} ● LIVE AUTO {RST}"
+            if state["follow_live"]
+            else f"{bg(156, 98, 22)}{C_WHITE}{BOLD} PAUSED SCRUB {RST}"
+        )
+    )
+    gfx_tag = f"{bg(34, 84, 118)}{C_WHITE}{BOLD} KITTY HD {RST}" if state["kitty_gfx"] else f"{C_MUTED}(--kitty=HD){RST}"
+    ro_tag = f"{C_GREEN}RO-PEEK{RST}"
+    right_top = f"{mode_tag} {gfx_tag} {ro_tag}"
+    gap = max(1, cols - vis_len(tab_str) - vis_len(right_top) - 1)
+    nav_row = pad_vis(f" {tab_str}{' ' * gap}{right_top}", cols)
+
+    body_h = max(16, rows - 2)
+    kitty_seq = ""
+
+    # Determine active scene total for frame progress strip
+    active_scene = next((s for s in snap["scenes_progress"] if s["active"]), None)
+    spf = snap["sec_per_frame"]
+
+    if state["view"] == "2":
+        # Fullscreen HD Frame view
+        left_w = cols
+        right_box = None
+    else:
+        right_w = max(40, min(50, (cols * 37) // 100))
+        left_w = cols - right_w - 1
+
+    # Left Preview Box (height = body_h; bottom 2 inner rows reserved for frame info + progress bar)
+    inner_lw = left_w - 2
+    img_h_rows = max(4, body_h - 2 - 2)
+
+    if state["kitty_gfx"] and cur_path:
+        kitty_seq, orig_sz, fmb = cache.build_kitty_seq(cur_path, 3, 2, inner_lw, img_h_rows, cell_w, cell_h)
+        img_lines = ["" for _ in range(img_h_rows)]
+    else:
+        img_lines, orig_sz, fmb = cache.render_halfblock(cur_path, inner_lw, img_h_rows)
+        if state["kitty_gfx"] and not cur_path:
+            kitty_seq = KITTY_DELETE_SEQ
+
+    # Build 2-row frame metadata + scene progress footer inside the preview box
+    if cur_path:
+        fname = os.path.basename(cur_path)
+        res_txt = f"{orig_sz[0]}×{orig_sz[1]}" if orig_sz[0] else ""
+        info_line = (
+            f" {C_CYAN}{BOLD}{fname}{RST}  "
+            f"{C_SUB}Frame {state['frame_idx'] + 1}/{n_frames}{RST}  "
+            f"{C_TEXT}{res_txt}{RST}  "
+            f"{C_MUTED}{fmb:.1f} MB{RST}"
+        )
+        if active_scene:
+            sc_tot = active_scene["total"]
+            sc_done = active_scene["done"]
+            sc_eta = fmt_eta(max(0, sc_tot - sc_done) * spf) if spf else "--"
+            pb_w = max(12, inner_lw - 42)
+            prog_line = (
+                f" {C_SUB}Scene {active_scene['nr']}:{RST} "
+                f"{mini_bar(sc_done / max(1, sc_tot), pb_w, C_CYAN)} "
+                f"{C_CYAN}{BOLD}{100.0*sc_done/max(1,sc_tot):4.1f}%{RST} "
+                f"{C_SUB}({sc_done}/{sc_tot}) ETA {C_YELLOW}{sc_eta}{RST}"
+            )
+        else:
+            pb_w = max(12, inner_lw - 28)
+            prog_line = (
+                f" {C_SUB}Timeline:{RST} "
+                f"{mini_bar((state['frame_idx'] + 1) / max(1, n_frames), pb_w, C_CYAN)} "
+                f"{C_SUB}({state['frame_idx']+1}/{n_frames}){RST}"
+            )
+    else:
+        info_line = f" {C_MUTED}Watching {state['root_name']} (read-only) — waiting for PNG/JPG frames...{RST}"
+        prog_line = ""
+
+    rel_dir = os.path.relpath(snap["active_dir"], state["root_dir"]) if snap["active_dir"] else state["root_name"]
+    left_box = make_box(
+        f"{C_TITLE}LIVE RENDER PREVIEW{RST} {C_MUTED}({rel_dir}){RST}",
+        f"{C_GREEN}{orig_sz[0]}×{orig_sz[1]}{RST}" if orig_sz[0] else f"{C_MUTED}--{RST}",
+        img_lines + [info_line, prog_line],
+        left_w,
+    )
+
+    if state["view"] == "2":
+        body_lines = left_box
+    else:
+        gpu_box = render_gpu_box(snap, right_w)
+        cpu_box = render_cpu_box(snap, right_w)
+        pipe_h = max(6, body_h - len(gpu_box) - len(cpu_box))
+        pipe_box = render_pipeline_box(snap, right_w, pipe_h)
+        right_col = (gpu_box + cpu_box + pipe_box)[:body_h]
+        while len(right_col) < body_h:
+            right_col.append(" " * right_w)
+        body_lines = [f"{left_box[i]} {right_col[i]}" for i in range(body_h)]
+
+    keys = (
+        f" {C_CYAN}[1/2]{C_SUB} Split/Full  "
+        f"{C_CYAN}[←/→]{C_SUB} Scrub Frames  "
+        f"{C_CYAN}[Space]{C_SUB} Flipbook  "
+        f"{C_CYAN}[L]{C_SUB} Live Latest  "
+        f"{C_CYAN}[Q]{C_SUB} Quit{RST}"
+    )
+    msg = state.get("flash_msg", "")
+    if msg:
+        fgap = max(1, cols - vis_len(keys) - vis_len(msg) - 1)
+        footer = keys + (" " * fgap) + msg
+    else:
+        footer = keys
+
+    all_rows = ([nav_row] + body_lines + [pad_vis(footer, cols)])[:rows]
+    text_part = "\x1b[H" + "\r\n".join(r + "\x1b[K" for r in all_rows)
+    if state["kitty_gfx"]:
+        return SYNC_START + text_part + kitty_seq + SYNC_END
+    return text_part
+
+
+def main():
+    parser = argparse.ArgumentParser(description="render-tui — Read-Only Live Movie Render Monitor & Kitty HD Preview")
+    parser.add_argument("path", nargs="?", default=".", help="Project or render directory to peek at (read-only)")
+    parser.add_argument("--kitty", action="store_true", help="Open inside a Kitty window for crisp native HD frame preview")
+    parser.add_argument("--no-kitty-gfx", action="store_true", help="Force half-block rendering even inside Kitty")
+    args = parser.parse_args()
+
+    target_dir = os.path.abspath(args.path)
+    if not os.path.isdir(target_dir):
+        print(f"Directory not found: {target_dir}", file=sys.stderr)
+        sys.exit(1)
+
+    if args.kitty and not detect_kitty_graphics():
+        kitty_bin = shutil.which("kitty")
+        if not kitty_bin:
+            print("kitty is not installed", file=sys.stderr)
+            sys.exit(1)
+        cmd = [
+            kitty_bin,
+            "--title", f"render-tui • {os.path.basename(target_dir)}",
+            "--override", "initial_window_width=150c",
+            "--override", "initial_window_height=42c",
+            "--override", "remember_window_size=no",
+            os.path.realpath(__file__),
+            target_dir,
+        ]
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return
+
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        print("render-tui requires an interactive terminal (TTY). Try 'render-tui <dir> --kitty'.", file=sys.stderr)
+        sys.exit(1)
+
+    kitty_gfx = detect_kitty_graphics() and not args.no_kitty_gfx
+    mon = SystemAndRenderMonitor(target_dir)
+    mon.start()
+    cache = FrameImageCache()
+
+    state = {
+        "view": "1",
+        "kitty_gfx": kitty_gfx,
+        "root_dir": target_dir,
+        "root_name": os.path.basename(target_dir),
+        "follow_live": True,
+        "flipbook": False,
+        "frame_idx": 0,
+        "flash_msg": "",
+        "flash_until": 0.0,
+    }
+
+    def flash(msg, secs=2.0):
+        state["flash_msg"] = msg
+        state["flash_until"] = time.monotonic() + secs
+
+    fd = sys.stdin.fileno()
+    old_term = termios.tcgetattr(fd)
+    stop_flag = [False]
+
+    def _sig(_s, _f):
+        stop_flag[0] = True
+
+    signal.signal(signal.SIGINT, _sig)
+    signal.signal(signal.SIGTERM, _sig)
+
+    try:
+        tty.setcbreak(fd)
+        os.write(sys.stdout.fileno(), b"\x1b[?1049h\x1b[?25l\x1b[2J")
+        last_flip = time.monotonic()
+
+        while not stop_flag[0]:
+            now = time.monotonic()
+            if state["flash_msg"] and now > state["flash_until"]:
+                state["flash_msg"] = ""
+
+            snap = mon.snapshot()
+            n_fr = len(snap["frames"])
+            if state["flipbook"] and n_fr > 1 and (now - last_flip) >= 0.16:
+                state["frame_idx"] = (state["frame_idx"] + 1) % n_fr
+                last_flip = now
+
+            cols, rows, xp, yp = get_term_geometry()
+            frame_str = render_frame(snap, state, cache, cols, rows, xp, yp)
+            os.write(sys.stdout.fileno(), frame_str.encode("utf-8", errors="replace"))
+
+            timeout = 0.08 if state["flipbook"] else 0.50
+            rlist, _, _ = select.select([fd], [], [], timeout)
+            if not rlist:
+                continue
+
+            ch = os.read(fd, 8)
+            if ch in (b"q", b"Q", b"\x03", b"\x1b"):
+                break
+            elif ch in (b"1", b"2"):
+                state["view"] = ch.decode()
+            elif ch in (b"\x1b[D", b"h", b"H"):
+                state["follow_live"] = False
+                state["flipbook"] = False
+                if n_fr > 0:
+                    step = 5 if ch == b"H" else 1
+                    state["frame_idx"] = max(0, state["frame_idx"] - step)
+            elif ch in (b"\x1b[C", b"l", b"L"):
+                if ch in (b"l", b"L") and ch != b"\x1b[C":
+                    # 'L' snaps back to LIVE auto-follow!
+                    if ch == b"L":
+                        state["follow_live"] = True
+                        state["flipbook"] = False
+                        flash(f"{C_GREEN}Live auto-follow ON{RST}")
+                        continue
+                state["follow_live"] = False
+                state["flipbook"] = False
+                if n_fr > 0:
+                    state["frame_idx"] = min(n_fr - 1, state["frame_idx"] + 1)
+                    if state["frame_idx"] == n_fr - 1:
+                        state["follow_live"] = True
+            elif ch == b" ":
+                if n_fr > 1:
+                    state["flipbook"] = not state["flipbook"]
+                    if state["flipbook"]:
+                        state["follow_live"] = False
+                        flash(f"{C_PURPLE}Flipbook ON ({n_fr} frames){RST}")
+                    else:
+                        flash(f"{C_SUB}Flipbook paused{RST}")
+            elif ch == b"0":
+                state["follow_live"] = False
+                state["flipbook"] = False
+                state["frame_idx"] = 0
+            elif ch == b"$":
+                state["follow_live"] = True
+                state["flipbook"] = False
+                flash(f"{C_GREEN}Snapped to latest frame{RST}")
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_term)
+        cleanup = (KITTY_DELETE_SEQ if kitty_gfx else "") + "\x1b[?25h\x1b[?1049l"
+        os.write(sys.stdout.fileno(), cleanup.encode("ascii"))
+        mon.stop()
+        cache.cleanup()
+
+
+if __name__ == "__main__":
+    main()
