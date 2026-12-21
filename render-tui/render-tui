@@ -39,7 +39,7 @@ RST = "\x1b[0m"
 BOLD = "\x1b[1m"
 SYNC_START = "\x1b[?2026h"
 SYNC_END = "\x1b[?2026l"
-KITTY_DELETE_SEQ = "\x1b_Ga=d,d=i,i=1,q=2;\x1b\\"
+KITTY_DELETE_SEQ = "\x1b_Ga=d,d=A,q=2;\x1b\\"
 
 
 def fg(r, g, b):
@@ -191,6 +191,7 @@ class SystemAndRenderMonitor:
         # Render project state (strictly read-only!)
         self.active_dir = None
         self.frames = []          # sorted completed frame paths in active_dir
+        self.latest_idx = 0       # index in self.frames of the most recently written frame
         self.sec_per_frame = None
         self.film_meta = None     # parsed film/*.toml if found
         self.scenes_progress = [] # list of dicts(nr, name, done, total, active)
@@ -353,6 +354,7 @@ class SystemAndRenderMonitor:
                         pass
             cand.sort(key=lambda x: natural_key(x[0]))
             frames = [c[0] for c in cand]
+            latest_idx = max(range(len(cand)), key=lambda i: cand[i][1]) if cand else 0
 
             # Estimate seconds per frame from recent completed mtimes (last 12 frames by mtime)
             by_mtime = sorted(cand, key=lambda x: x[1])
@@ -471,6 +473,7 @@ class SystemAndRenderMonitor:
         with self.lock:
             self.active_dir = active_dir
             self.frames = frames
+            self.latest_idx = latest_idx if active_dir and frames else 0
             self.sec_per_frame = sec_per_frame
             self.film_meta = film_meta
             self.scenes_progress = scenes_prog
@@ -502,6 +505,7 @@ class SystemAndRenderMonitor:
                 "render_proc": dict(self.render_proc) if self.render_proc else None,
                 "active_dir": self.active_dir,
                 "frames": list(self.frames),
+                "latest_idx": self.latest_idx,
                 "sec_per_frame": self.sec_per_frame,
                 "film_meta": dict(self.film_meta) if self.film_meta else None,
                 "scenes_progress": [dict(s) for s in self.scenes_progress],
@@ -1077,7 +1081,7 @@ def render_frame(snap, state, cache, cols, rows, xpixel, ypixel):
         cur_path = state["inspect_path"]
     elif n_frames > 0:
         if state["follow_live"] and not state["flipbook"]:
-            state["frame_idx"] = n_frames - 1
+            state["frame_idx"] = max(0, min(n_frames - 1, snap.get("latest_idx", n_frames - 1)))
         else:
             state["frame_idx"] = max(0, min(n_frames - 1, state["frame_idx"]))
         cur_path = frames[state["frame_idx"]]
@@ -1256,7 +1260,7 @@ def render_frame(snap, state, cache, cols, rows, xpixel, ypixel):
     all_rows = ([nav_row] + body_lines + [pad_vis(footer, cols)])[:rows]
     text_part = "\x1b[H" + "\r\n".join(r + "\x1b[K" for r in all_rows)
     if state["kitty_gfx"]:
-        return SYNC_START + text_part + kitty_seq + SYNC_END
+        return SYNC_START + KITTY_DELETE_SEQ + text_part + kitty_seq + SYNC_END
     return text_part
 
 
@@ -1334,7 +1338,8 @@ def main():
 
     try:
         tty.setcbreak(fd)
-        os.write(sys.stdout.fileno(), b"\x1b[?1049h\x1b[?25l\x1b[2J")
+        init_seq = b"\x1b[?1049h\x1b[?25l\x1b[2J" + (KITTY_DELETE_SEQ.encode("ascii") if kitty_gfx else b"")
+        os.write(sys.stdout.fileno(), init_seq)
         last_flip = time.monotonic()
 
         while not stop_flag[0]:
