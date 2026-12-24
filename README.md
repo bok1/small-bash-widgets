@@ -78,6 +78,42 @@ render-tui /path/to/render_project --kitty
 
 ---
 
+### `dorado-tui` — Read-Only Live Dorado Basecalling & dRNA Modification Peek Viewer
+
+A 100% read-only TrueColor terminal cockpit for Oxford Nanopore **Dorado** direct-RNA basecalling and modification (`m6A`, `inosine`, `m5C`, `pseU`, `poly(A)`) pipelines — zero GPU/VRAM usage, `<1%` CPU.
+
+- **`[1]` Live Run Cockpit:** Active `dorado basecaller` PID, `.bam.tmp` live write speed (`MB/s`) & intra-file progress bar, per-sample pod5 progress & rolling ETA, live RTX GPU/VRAM/power/temp/clocks, `STOP` sentinel status, and live log tail.
+- **`[2]` Live BAM & Read Peek:** Samples reads directly from completed pod5 or aligned BAMs via `samtools` for Braille histograms of read Q-score (`qs`), **poly(A) tail length (`pt`)**, read length (`N50`), and scrollable **5'→3' single-read modification ribbons** decoded from `MM`/`ML` tags.
+- **`[3]` Mod-Hit & Volcano Explorer:** Interactive 2×4 Braille volcano plot (`diff` vs `-log10(q)` with `|Δ|≥20%` and `q≤0.05` guides), sortable/searchable differential sites table, and **one-key `[Enter]` / `[B]` jump straight into `bam-tui`** in 2-BAM synchronized compare mode at that exact locus!
+- **`[4]` QC & rRNA Ground-Truth Calibration:** Known rRNA cutoff benchmark (`0.6→0.98`), DRACH enrichment bars, T0-vs-T0 negative control noise, donor identity correlation check, and detection power heatmap.
+- **Instant Shell Card (`--peek`):** Run `dorado-tui --peek` from your nanopore directory for a crisp one-shot status summary right in your terminal prompt.
+
+```bash
+dorado-tui /home/bok1/Desktop/nano          # Full 4-view live TUI (auto-detects drna_mods/)
+dorado-tui /home/bok1/Desktop/nano --peek   # Crisp one-shot ANSI summary card in shell
+```
+
+---
+
+### `align-tui` — Ultrawide Desktop & Bash Terminal Aligner (X11 / MATE)
+
+Pure-Python + `libX11` (EWMH) desktop & terminal aligner with zero external dependencies (`wmctrl`/`xdotool` not required). Automatically respects MATE panels (`_NET_WORKAREA`), window borders (`_NET_FRAME_EXTENTS`), and character-grid resize increments (`WM_NORMAL_HINTS`) for pixel-straight top/bottom edges.
+
+- **Role-Aware Presets (`command`, `focus`, `cockpit`, `grid8`, `grid6`, `grid4`, `cols4`, `cols3`, `hero`, `split2`, `auto`):** Keeps browsers (`google-chrome`, `firefox`) in hero slots and terminals (`mate-terminal`, `kitty`, `xterm`) in surrounding slots using optimal minimum-distance bipartite matching so windows never scramble.
+- **Spaced (`--space`, 8 px) & Flush (`--close`, 0 px) Modes:** Toggle cleanly via CLI or live inside the TUI (`[Space]`, `[C]`, `[G]`).
+- **Multi-Step Undo (`align-tui undo` / `[U]`):** Automatically snapshots exact pre-alignment geometry before every move and restores pixel-for-pixel.
+- **Custom Presets (`align-tui save <name>`):** Snapshot any hand-arranged desktop layout into `~/.config/align-tui/presets.toml` as resolution-independent fractional ratios.
+
+```bash
+align-tui                     # Interactive TrueColor TUI with live desktop blueprint
+align-tui command --space     # 8-window Command Center with 8 px gaps
+align-tui command --close     # Tight 0 px flush alignment
+align-tui undo                # Restore exact previous window positions
+align-tui save my-layout      # Save current desktop layout as a reusable preset
+```
+
+---
+
 ## Requirements (Ubuntu / PipeWire)
 
 - Linux with **PipeWire** (`pw-cat`, `pw-play`, `wpctl`) and **ffmpeg** (for `cam-tui`)

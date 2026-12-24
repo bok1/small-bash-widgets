@@ -1,0 +1,721 @@
+#!/usr/bin/python3
+"""
+align-tui — Ultrawide Desktop & Bash Terminal Aligner (X11 / MATE)
+Zero external dependencies (pure Python + libX11 EWMH).
+
+Usage:
+  align-tui                          # Interactive TrueColor TUI with live desktop preview
+  align-tui command                  # Snap open windows to your 8-window Command Center (spaced)
+  align-tui command --close          # Same preset, flush 0px edge-to-edge
+  align-tui command --space          # Same preset, clean 8px spacing (default)
+  align-tui command --gap 12         # Custom gap in pixels
+  align-tui undo                     # Restore exact pre-alignment window positions
+  align-tui save <name>              # Snapshot current desktop layout as a reusable preset
+  align-tui delete <name>            # Delete a custom saved preset
+  align-tui list                     # List all presets + detected visible windows
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import select
+import shutil
+import signal
+import sys
+import termios
+import tty
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+
+from presets import (  # noqa: E402
+    Preset,
+    Slot,
+    all_presets,
+    delete_custom_preset,
+    filter_windows,
+    get_preset,
+    load_undo_stack,
+    match_windows_to_slots,
+    pop_undo_snapshot,
+    push_undo_snapshot,
+    resolve_auto_slots,
+    save_current_as_preset,
+    slot_to_pixels,
+)
+from x11_wm import WindowInfo, WorkArea, X11WM  # noqa: E402
+
+
+# --- TrueColor ANSI Styling (matches small-bash-widgets aesthetic) ---
+
+RST = "\x1b[0m"
+BOLD = "\x1b[1m"
+DIM = "\x1b[2m"
+SYNC_START = "\x1b[?2026h"
+SYNC_END = "\x1b[?2026l"
+
+
+def fg(r: int, g: int, b: int) -> str:
+    return f"\x1b[38;2;{r};{g};{b}m"
+
+
+def bg(r: int, g: int, b: int) -> str:
+    return f"\x1b[48;2;{r};{g};{b}m"
+
+
+C_BORDER = fg(64, 78, 100)
+C_ACTIVE_BORDER = fg(78, 198, 255)
+C_TITLE = fg(238, 244, 252) + BOLD
+C_SUB = fg(142, 158, 180)
+C_MUTED = fg(92, 108, 130)
+C_TEXT = fg(224, 232, 242)
+C_WHITE = fg(252, 253, 255)
+C_CYAN = fg(78, 198, 255)
+C_TEAL = fg(64, 186, 174)
+C_GREEN = fg(82, 218, 120)
+C_YELLOW = fg(247, 204, 72)
+C_ORANGE = fg(250, 148, 52)
+C_RED = fg(255, 92, 98)
+C_PURPLE = fg(196, 124, 255)
+BG_SEL = bg(34, 54, 78)
+BG_BADGE = bg(28, 38, 54)
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+GAP_MODES = [
+    ("space", 8),
+    ("close", 0),
+    ("wide", 14),
+]
+
+SCOPE_MODES = [
+    ("smart", "Terminals + Browser"),
+    ("terms", "Terminals only"),
+    ("all", "All visible windows"),
+]
+
+
+def vis_len(s: str) -> int:
+    return len(ANSI_RE.sub("", s))
+
+
+def pad_vis(s: str, width: int, align: str = "left") -> str:
+    vl = vis_len(s)
+    if vl >= width:
+        out = []
+        count = 0
+        i = 0
+        while i < len(s) and count < width:
+            if s[i] == "\x1b":
+                m = ANSI_RE.match(s, i)
+                if m:
+                    out.append(m.group(0))
+                    i = m.end()
+                    continue
+            out.append(s[i])
+            count += 1
+            i += 1
+        out.append(RST)
+        return "".join(out)
+    diff = width - vl
+    if align == "right":
+        return (" " * diff) + s
+    if align == "center":
+        l = diff // 2
+        return (" " * l) + s + (" " * (diff - l))
+    return s + (" " * diff)
+
+
+def make_box(title: str, right_title: str, lines: List[str], width: int, border_color: str = C_BORDER) -> List[str]:
+    inner_w = max(2, width - 2)
+    t_vis = vis_len(title)
+    r_vis = vis_len(right_title)
+    if right_title:
+        dash = max(1, inner_w - t_vis - r_vis - 6)
+        top = f"{border_color}╭─{RST} {title} {border_color}{'─' * dash}{RST} {right_title} {border_color}─╮{RST}"
+        if vis_len(top) != width:
+            top = f"{border_color}╭─{RST}{pad_vis(f'{title}  {right_title}', inner_w - 2)}{border_color}─╮{RST}"
+    else:
+        dash = max(1, inner_w - t_vis - 3)
+        top = f"{border_color}╭─{RST} {title} {border_color}{'─' * dash}╮{RST}"
+        if vis_len(top) != width:
+            top = f"{border_color}╭─{RST}{pad_vis(title, inner_w - 2)}{border_color}─╮{RST}"
+
+    rows = [top]
+    for line in lines:
+        rows.append(f"{border_color}│{RST}{pad_vis(line, inner_w)}{border_color}│{RST}")
+    rows.append(f"{border_color}╰{'─' * inner_w}╯{RST}")
+    return rows
+
+
+# --- Core Actions (shared between CLI and TUI) ---
+
+def apply_preset(
+    wm: X11WM,
+    preset: Preset,
+    gap: int = 8,
+    scope: str = "smart",
+    rotate: int = 0,
+    record_undo: bool = True,
+) -> Tuple[int, str]:
+    wa = wm.workarea()
+    wins_all = wm.list_windows(desktop_only=True, include_hidden=False)
+    wins = filter_windows(wins_all, scope, preset)
+    if not wins:
+        return 0, "No matching visible windows on the current desktop."
+
+    slots = resolve_auto_slots(wins) if preset.name == "auto" else preset.slots
+    matches = match_windows_to_slots(wins, slots, wa, gap, rotate=rotate)
+    if not matches:
+        return 0, "Could not match windows to preset slots."
+
+    if record_undo:
+        push_undo_snapshot([w for w, _, _ in matches], f"{preset.name} (gap={gap}px)")
+
+    for w, slot, (ox, oy, ow, oh) in matches:
+        is_bottom_only = (slot.ry > 0.05) and ((slot.ry + slot.rh) >= 0.98)
+        wm.move_resize_outer(
+            w,
+            ox,
+            oy,
+            ow,
+            oh,
+            center_grid_remainder=(gap > 0),
+            align_bottom=is_bottom_only,
+        )
+    wm.flush_and_sync(wait_ms=40)
+
+    mode_lbl = "close (0px)" if gap == 0 else f"space ({gap}px)"
+    return len(matches), f"Aligned {len(matches)} window(s) -> '{preset.name}' [{mode_lbl}]"
+
+
+def apply_undo(wm: X11WM) -> Tuple[int, str]:
+    entry = pop_undo_snapshot()
+    if not entry:
+        return 0, "Undo stack is empty — nothing to restore."
+
+    live_by_id = {w.wid: w for w in wm.list_windows(desktop_only=False, include_hidden=True)}
+    restored = 0
+    for snap in entry.get("windows", []):
+        wid = int(snap["wid"])
+        win = live_by_id.get(wid)
+        if not win:
+            continue
+        wm.move_resize_outer(
+            win,
+            int(snap["ox"]),
+            int(snap["oy"]),
+            int(snap["ow"]),
+            int(snap["oh"]),
+            center_grid_remainder=False,
+        )
+        restored += 1
+    wm.flush_and_sync(wait_ms=40)
+    lbl = entry.get("label", "previous")
+    return restored, f"Restored {restored} window(s) from before '{lbl}'"
+
+
+# --- Live ASCII Desktop Map Renderer ---
+
+def render_desktop_map(
+    slots: List[Slot],
+    matches: List[Tuple[WindowInfo, Slot, Tuple[int, int, int, int]]],
+    wa: WorkArea,
+    map_w: int,
+    map_h: int,
+    gap: int,
+) -> List[str]:
+    """Render a crisp TrueColor proportional blueprint of the desktop & matched windows."""
+    W = max(24, map_w)
+    H = max(8, map_h)
+
+    # Map slot object -> assigned window(s)
+    slot_to_wins = {}
+    for w, s, box in matches:
+        slot_to_wins.setdefault(id(s), []).append((w, box))
+
+    # Character + color grids
+    chars = [[" "] * W for _ in range(H)]
+    cols = [[C_MUTED] * W for _ in range(H)]
+
+    for idx, s in enumerate(slots, 1):
+        assigned = slot_to_wins.get(id(s), [])
+        x0 = max(0, min(W - 2, int(round(s.rx * (W - 1)))))
+        x1 = max(x0 + 2, min(W - 1, int(round((s.rx + s.rw) * (W - 1)))))
+        y0 = max(0, min(H - 2, int(round(s.ry * (H - 1)))))
+        y1 = max(y0 + 2, min(H - 1, int(round((s.ry + s.rh) * (H - 1)))))
+
+        # Slight visual separation inside ASCII map when gap > 0
+        if gap > 0 and x1 - x0 >= 5 and s.rx > 0.001:
+            x0 = min(x1 - 2, x0 + 1)
+
+        if assigned:
+            role = assigned[0][0].role
+            bcol = C_YELLOW if role == "browser" else (C_CYAN if role == "terminal" else C_PURPLE)
+            tcol = C_WHITE + BOLD
+        else:
+            bcol = fg(66, 78, 96)
+            tcol = C_MUTED
+
+        # Draw rounded box
+        for y in range(y0, y1 + 1):
+            for x in range(x0, x1 + 1):
+                if y == y0 and x == x0:
+                    ch, col = "╭", bcol
+                elif y == y0 and x == x1:
+                    ch, col = "╮", bcol
+                elif y == y1 and x == x0:
+                    ch, col = "╰", bcol
+                elif y == y1 and x == x1:
+                    ch, col = "╯", bcol
+                elif y in (y0, y1):
+                    ch, col = "─", bcol
+                elif x in (x0, x1):
+                    ch, col = "│", bcol
+                else:
+                    ch, col = " ", C_TEXT
+                chars[y][x] = ch
+                cols[y][x] = col
+
+        inner_w = max(1, x1 - x0 - 1)
+        mid_y = (y0 + y1) // 2
+
+        # Slot header label
+        hdr = f"{idx}:{s.label}"[:inner_w]
+        if y1 - y0 >= 3:
+            hy = y0 + 1
+            for k, ch in enumerate(hdr):
+                chars[hy][x0 + 1 + k] = ch
+                cols[hy][x0 + 1 + k] = bcol
+
+        # Matched window title + pixel dims
+        if assigned:
+            w0, box0 = assigned[0]
+            ttl = (w0.title or w0.wm_class)[:inner_w]
+            dim_txt = f"{box0[2]}x{box0[3]}"[:inner_w]
+            ty = mid_y if (y1 - y0 >= 3 and mid_y > y0 + 1) else y0 + 1
+            if ty < y1:
+                for k, ch in enumerate(ttl):
+                    chars[ty][x0 + 1 + k] = ch
+                    cols[ty][x0 + 1 + k] = tcol
+            if ty + 1 < y1:
+                for k, ch in enumerate(dim_txt):
+                    chars[ty + 1][x0 + 1 + k] = ch
+                    cols[ty + 1][x0 + 1 + k] = C_SUB
+        else:
+            empty = "(open slot)"[:inner_w]
+            if mid_y > y0 and mid_y < y1:
+                for k, ch in enumerate(empty):
+                    chars[mid_y][x0 + 1 + k] = ch
+                    cols[mid_y][x0 + 1 + k] = C_MUTED
+
+    lines = []
+    for y in range(H):
+        parts = []
+        last_c = None
+        for x in range(W):
+            c = cols[y][x]
+            if c != last_c:
+                parts.append(RST + c)
+                last_c = c
+            parts.append(chars[y][x])
+        parts.append(RST)
+        lines.append("".join(parts))
+    return lines
+
+
+# --- Interactive TrueColor TUI ---
+
+def read_key(fd: int, timeout: float = 0.25) -> Optional[str]:
+    r, _, _ = select.select([fd], [], [], timeout)
+    if not r:
+        return None
+    b = os.read(fd, 1)
+    if not b:
+        return None
+    if b == b"\x1b":
+        # Check for escape sequence
+        r2, _, _ = select.select([fd], [], [], 0.02)
+        if not r2:
+            return "ESC"
+        seq = os.read(fd, 8)
+        if seq.startswith(b"[A"):
+            return "UP"
+        if seq.startswith(b"[B"):
+            return "DOWN"
+        if seq.startswith(b"[C"):
+            return "RIGHT"
+        if seq.startswith(b"[D"):
+            return "LEFT"
+        if seq.startswith(b"[15~"):
+            return "F5"
+        return "ESC"
+    if b in (b"\r", b"\n"):
+        return "ENTER"
+    if b in (b"\x7f", b"\x08"):
+        return "BACKSPACE"
+    if b == b"\x03":
+        return "CTRL_C"
+    return b.decode("utf-8", errors="ignore")
+
+
+def run_tui(wm: X11WM, initial_gap: int = 8, initial_scope: str = "smart"):
+    fd = sys.stdin.fileno()
+    old_tty = termios.tcgetattr(fd)
+    resized = [True]
+
+    def on_winch(_sig, _frame):
+        resized[0] = True
+
+    signal.signal(signal.SIGWINCH, on_winch)
+
+    presets = all_presets()
+    sel = 0
+    gap_idx = 1 if initial_gap == 0 else (2 if initial_gap >= 12 else 0)
+    gap_px = initial_gap
+    scope_idx = [m[0] for m in SCOPE_MODES].index(initial_scope) if initial_scope in [m[0] for m in SCOPE_MODES] else 0
+    rotate = 0
+    status_msg = "Ready — press [Enter] to align, [C] close 0px, [Space] spaced 8px, [U] undo"
+    status_col = C_TEAL
+    prompt_mode: Optional[str] = None
+    prompt_buf = ""
+
+    def refresh_state():
+        wa_ = wm.workarea()
+        desk_ = wm.current_desktop()
+        wins_ = wm.list_windows(desktop_only=True, include_hidden=False)
+        undo_n_ = len(load_undo_stack())
+        return wa_, desk_, wins_, undo_n_
+
+    wa, desk, wins_all, undo_n = refresh_state()
+
+    try:
+        tty.setraw(fd)
+        sys.stdout.write("\x1b[?1049h\x1b[?25l")
+        sys.stdout.flush()
+
+        while True:
+            tsize = shutil.get_terminal_size((120, 34))
+            tw, th = max(84, tsize.columns), max(22, tsize.lines)
+            preset = presets[sel]
+            scope_key, scope_lbl = SCOPE_MODES[scope_idx]
+            wins = filter_windows(wins_all, scope_key, preset)
+            slots = resolve_auto_slots(wins) if preset.name == "auto" else preset.slots
+            matches = match_windows_to_slots(wins, slots, wa, gap_px, rotate=rotate)
+
+            gap_tag = f"{C_ORANGE}CLOSE 0px{RST}" if gap_px == 0 else f"{C_GREEN}SPACE {gap_px}px{RST}"
+            undo_tag = f"{C_YELLOW}Undo:{undo_n}{RST}" if undo_n > 0 else f"{C_MUTED}Undo:0{RST}"
+
+            # Header bar
+            hdr_left = (
+                f" {C_CYAN}{BOLD}align-tui{RST}  "
+                f"{C_SUB}Desktop {desk} · Workarea {C_WHITE}{wa.w}×{wa.h}{RST} "
+                f"{C_MUTED}(+{wa.x},+{wa.y}){RST}"
+            )
+            hdr_right = f"{gap_tag}  {C_MUTED}│{RST}  {C_CYAN}{scope_lbl}{RST}  {C_MUTED}│{RST}  {undo_tag} "
+            pad_mid = max(1, tw - vis_len(hdr_left) - vis_len(hdr_right))
+            header_line = f"{BG_BADGE}{hdr_left}{' ' * pad_mid}{hdr_right}{RST}"
+
+            # Split layout: Left presets column (30 cols) | Right blueprint + window list
+            left_w = min(34, max(26, tw // 4))
+            right_w = tw - left_w - 1
+            body_h = th - 4  # header + status + footer
+
+            # Left box: Presets
+            p_lines: List[str] = []
+            for idx, p in enumerate(presets):
+                tag = "auto" if p.name == "auto" else f"{len(p.slots)}s"
+                mark = "★" if not p.builtin else " "
+                if idx == sel:
+                    row = f"{BG_SEL}{C_CYAN}{BOLD}▸ {p.name:<13}{RST}{BG_SEL}{C_YELLOW}{mark}{tag:>4} {RST}"
+                else:
+                    row = f"  {C_TEXT}{p.name:<13}{C_MUTED}{mark}{tag:>4} "
+                p_lines.append(pad_vis(row, left_w - 2))
+            while len(p_lines) < body_h - 2:
+                p_lines.append("")
+            p_lines = p_lines[: body_h - 2]
+            left_box = make_box(
+                f"{C_TITLE}Presets{RST}",
+                f"{C_MUTED}{len(presets)}{RST}",
+                p_lines,
+                left_w,
+                border_color=C_ACTIVE_BORDER,
+            )
+
+            # Right top: Live Desktop Blueprint
+            map_box_h = max(11, int(body_h * 0.56))
+            win_box_h = max(6, body_h - map_box_h)
+            map_lines = render_desktop_map(slots, matches, wa, right_w - 4, map_box_h - 3, gap_px)
+            desc_line = f" {C_SUB}{preset.description}{RST}"
+            right_top = make_box(
+                f"{C_TITLE}Live Preview: {C_CYAN}{preset.name}{RST}",
+                f"{gap_tag}  {C_SUB}{len(matches)}/{len(slots)} slots{RST}",
+                [desc_line] + [f" {ln}" for ln in map_lines],
+                right_w,
+                border_color=C_BORDER,
+            )
+
+            # Right bottom: Matched Open Windows
+            w_lines: List[str] = []
+            for idx, (w, s, box) in enumerate(matches, 1):
+                rc = C_YELLOW if w.role == "browser" else (C_CYAN if w.role == "terminal" else C_PURPLE)
+                rtag = "WEB " if w.role == "browser" else ("TERM" if w.role == "terminal" else "APP ")
+                title_clean = (w.title or w.wm_class).replace("\n", " ")
+                dim_s = f"{box[2]}×{box[3]}+{box[0]}+{box[1]}"
+                w_lines.append(
+                    f" {C_MUTED}{idx:2d}.{RST} {rc}{rtag}{RST} "
+                    f"{C_TEAL}{s.label:<10}{RST} {C_MUTED}←{RST} "
+                    f"{C_WHITE}{title_clean[: max(12, right_w - 44)]:<{max(12, right_w - 44)}}{RST} "
+                    f"{C_SUB}{dim_s}{RST}"
+                )
+            if not w_lines:
+                w_lines.append(f" {C_MUTED}No matching visible windows on desktop {desk}. Press [A] to include all windows.{RST}")
+            while len(w_lines) < win_box_h - 2:
+                w_lines.append("")
+            w_lines = w_lines[: win_box_h - 2]
+            right_bot = make_box(
+                f"{C_TITLE}Window Assignment{RST}",
+                f"{C_MUTED}{len(wins)} active ({len(wins_all)} total){RST}",
+                w_lines,
+                right_w,
+                border_color=C_BORDER,
+            )
+
+            right_col = right_top + right_bot
+            while len(right_col) < len(left_box):
+                right_col.append(" " * right_w)
+
+            # Compose full frame
+            frame = [header_line]
+            for lb, rb in zip(left_box, right_col):
+                frame.append(f"{lb} {rb}")
+
+            if prompt_mode == "save":
+                status_bar = (
+                    f" {C_YELLOW}{BOLD}Save current desktop as preset name:{RST} "
+                    f"{C_WHITE}{prompt_buf}█{RST}  {C_MUTED}(Enter to save, Esc to cancel){RST}"
+                )
+            else:
+                status_bar = f" {status_col}● {status_msg}{RST}"
+            frame.append(pad_vis(status_bar, tw))
+
+            footer = (
+                f" {C_CYAN}[↑↓]{RST} Preset  "
+                f"{C_GREEN}[Enter]{RST} Apply  "
+                f"{C_ORANGE}[C]{RST} Close 0px  "
+                f"{C_GREEN}[Space]{RST} Space 8px  "
+                f"{C_CYAN}[G]{RST} Gap  "
+                f"{C_YELLOW}[U]{RST} Undo  "
+                f"{C_CYAN}[R]{RST} Rotate  "
+                f"{C_CYAN}[A]{RST} Filter  "
+                f"{C_PURPLE}[S]{RST} Save  "
+                f"{C_RED}[Q]{RST} Quit"
+            )
+            frame.append(f"{BG_BADGE}{pad_vis(footer, tw)}{RST}")
+
+            out = SYNC_START + "\x1b[H\x1b[2J" + "\r\n".join(frame[:th]) + SYNC_END
+            sys.stdout.write(out)
+            sys.stdout.flush()
+
+            key = read_key(fd, timeout=0.35)
+            if key is None:
+                continue
+
+            if prompt_mode == "save":
+                if key in ("ESC", "CTRL_C"):
+                    prompt_mode = None
+                    prompt_buf = ""
+                    status_msg = "Save cancelled."
+                    status_col = C_SUB
+                elif key == "ENTER":
+                    try:
+                        wa, desk, wins_all, undo_n = refresh_state()
+                        snap_wins = filter_windows(wins_all, scope_key, preset)
+                        saved = save_current_as_preset(prompt_buf, snap_wins, wa)
+                        presets = all_presets()
+                        sel = next((i for i, p in enumerate(presets) if p.name == saved.name), sel)
+                        status_msg = f"Saved preset '{saved.name}' ({len(saved.slots)} slots) -> ~/.config/align-tui/presets.toml"
+                        status_col = C_GREEN
+                    except Exception as exc:
+                        status_msg = f"Save failed: {exc}"
+                        status_col = C_RED
+                    prompt_mode = None
+                    prompt_buf = ""
+                elif key == "BACKSPACE":
+                    prompt_buf = prompt_buf[:-1]
+                elif len(key) == 1 and (key.isalnum() or key in "-_"):
+                    prompt_buf += key
+                continue
+
+            if key in ("q", "Q", "ESC", "CTRL_C"):
+                break
+            elif key in ("UP", "k", "K"):
+                sel = (sel - 1) % len(presets)
+                rotate = 0
+            elif key in ("DOWN", "j", "J"):
+                sel = (sel + 1) % len(presets)
+                rotate = 0
+            elif key == "ENTER":
+                wa, desk, wins_all, undo_n = refresh_state()
+                cnt, msg = apply_preset(wm, presets[sel], gap=gap_px, scope=scope_key, rotate=rotate)
+                status_msg, status_col = msg, (C_GREEN if cnt > 0 else C_ORANGE)
+                wa, desk, wins_all, undo_n = refresh_state()
+            elif key in ("c", "C"):
+                gap_px = 0
+                gap_idx = 1
+                wa, desk, wins_all, undo_n = refresh_state()
+                cnt, msg = apply_preset(wm, presets[sel], gap=0, scope=scope_key, rotate=rotate)
+                status_msg, status_col = msg, (C_GREEN if cnt > 0 else C_ORANGE)
+                wa, desk, wins_all, undo_n = refresh_state()
+            elif key == " ":
+                gap_px = 8
+                gap_idx = 0
+                wa, desk, wins_all, undo_n = refresh_state()
+                cnt, msg = apply_preset(wm, presets[sel], gap=8, scope=scope_key, rotate=rotate)
+                status_msg, status_col = msg, (C_GREEN if cnt > 0 else C_ORANGE)
+                wa, desk, wins_all, undo_n = refresh_state()
+            elif key in ("g", "G"):
+                gap_idx = (gap_idx + 1) % len(GAP_MODES)
+                name_g, gap_px = GAP_MODES[gap_idx]
+                status_msg = f"Gap set to {name_g} ({gap_px}px) — press [Enter] to apply"
+                status_col = C_CYAN
+            elif key in ("u", "U"):
+                cnt, msg = apply_undo(wm)
+                status_msg, status_col = msg, (C_YELLOW if cnt > 0 else C_ORANGE)
+                wa, desk, wins_all, undo_n = refresh_state()
+            elif key in ("r", "R"):
+                rotate += 1
+                status_msg = f"Rotated terminal slots (+{rotate}) — press [Enter] to apply"
+                status_col = C_CYAN
+            elif key in ("a", "A"):
+                scope_idx = (scope_idx + 1) % len(SCOPE_MODES)
+                status_msg = f"Window filter: {SCOPE_MODES[scope_idx][1]}"
+                status_col = C_CYAN
+            elif key in ("s", "S"):
+                prompt_mode = "save"
+                prompt_buf = ""
+            elif key in ("d", "D"):
+                cur = presets[sel]
+                if cur.builtin:
+                    status_msg = f"'{cur.name}' is a built-in preset and cannot be deleted."
+                    status_col = C_ORANGE
+                elif delete_custom_preset(cur.name):
+                    presets = all_presets()
+                    sel = min(sel, len(presets) - 1)
+                    status_msg = f"Deleted custom preset '{cur.name}'."
+                    status_col = C_YELLOW
+            elif key in ("l", "L", "F5"):
+                wa, desk, wins_all, undo_n = refresh_state()
+                status_msg = f"Refreshed: {len(wins_all)} visible window(s) on desktop {desk}."
+                status_col = C_TEAL
+    finally:
+        sys.stdout.write("\x1b[?25h\x1b[?1049l" + RST)
+        sys.stdout.flush()
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
+
+
+# --- CLI Entrypoint ---
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="align-tui",
+        description="Align bash terminals & desktop windows to ultrawide presets (X11 / MATE).",
+    )
+    parser.add_argument(
+        "action",
+        nargs="?",
+        default=None,
+        help="Preset name (e.g. command, focus, cockpit, grid8, cols4, auto), or: undo | save | delete | list",
+    )
+    parser.add_argument(
+        "arg",
+        nargs="?",
+        default=None,
+        help="Preset name for 'save <name>' or 'delete <name>'",
+    )
+    gap_grp = parser.add_mutually_exclusive_group()
+    gap_grp.add_argument("--space", action="store_true", help="Clean spaced layout (8 px gap, default)")
+    gap_grp.add_argument("--close", "--flush", action="store_true", dest="close", help="Tight edge-to-edge layout (0 px gap)")
+    gap_grp.add_argument("--gap", type=int, default=None, help="Custom gap in pixels (e.g. --gap 0 or --gap 10)")
+
+    scope_grp = parser.add_mutually_exclusive_group()
+    scope_grp.add_argument("--terms", action="store_true", help="Only align terminal windows")
+    scope_grp.add_argument("--all", action="store_true", help="Align all visible windows on current desktop")
+
+    parser.add_argument("--rotate", type=int, default=0, help="Rotate terminal slot assignment by N steps")
+    parser.add_argument("--no-undo", action="store_true", help="Do not push pre-align state onto the undo stack")
+    args = parser.parse_args(argv)
+
+    gap = 0 if args.close else (args.gap if args.gap is not None else 8)
+    scope = "terms" if args.terms else ("all" if args.all else "smart")
+
+    with X11WM() as wm:
+        if args.action is None:
+            run_tui(wm, initial_gap=gap, initial_scope=scope)
+            return 0
+
+        cmd = args.action.strip().lower()
+
+        if cmd == "undo":
+            cnt, msg = apply_undo(wm)
+            print(msg)
+            return 0 if cnt > 0 else 1
+
+        if cmd == "list":
+            wa = wm.workarea()
+            desk = wm.current_desktop()
+            wins = wm.list_windows(desktop_only=True, include_hidden=False)
+            undo_n = len(load_undo_stack())
+            print(f"Desktop {desk} | Workarea: {wa.w}x{wa.h} (+{wa.x},+{wa.y}) | Undo states: {undo_n}\n")
+            print("Presets:")
+            for p in all_presets():
+                tag = "custom" if not p.builtin else "built-in"
+                slots_s = "auto" if p.name == "auto" else f"{len(p.slots)} slots"
+                print(f"  {p.name:<12} [{slots_s:<8} {tag:<8}]  {p.description}")
+            print(f"\nVisible windows on desktop {desk} ({len(wins)}):")
+            for w in wins:
+                print(
+                    f"  {w.wid_hex} [{w.role:<8}] {w.ow:4d}x{w.oh:4d}+{w.ox:4d}+{w.oy:4d}  "
+                    f"{w.wm_class:<16}  {w.title[:60]}"
+                )
+            return 0
+
+        if cmd == "save":
+            if not args.arg:
+                print("Usage: align-tui save <preset-name>", file=sys.stderr)
+                return 2
+            wa = wm.workarea()
+            wins = wm.list_windows(desktop_only=True, include_hidden=False)
+            if scope == "terms":
+                wins = [w for w in wins if w.role == "terminal"]
+            saved = save_current_as_preset(args.arg, wins, wa)
+            print(f"Saved custom preset '{saved.name}' ({len(saved.slots)} slots) to ~/.config/align-tui/presets.toml")
+            return 0
+
+        if cmd == "delete":
+            if not args.arg:
+                print("Usage: align-tui delete <preset-name>", file=sys.stderr)
+                return 2
+            if delete_custom_preset(args.arg):
+                print(f"Deleted custom preset '{args.arg}'.")
+                return 0
+            print(f"Custom preset '{args.arg}' not found.", file=sys.stderr)
+            return 1
+
+        preset = get_preset(cmd)
+        if preset is None:
+            names = ", ".join(p.name for p in all_presets())
+            print(f"Unknown preset '{args.action}'. Available: {names}", file=sys.stderr)
+            return 2
+
+        cnt, msg = apply_preset(wm, preset, gap=gap, scope=scope, rotate=args.rotate, record_undo=not args.no_undo)
+        print(msg)
+        return 0 if cnt > 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
